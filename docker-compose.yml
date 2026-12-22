@@ -1,0 +1,16 @@
+services:
+  bridge:
+    build: .
+    env_file: .env
+    # Port NUR auf localhost des Mini-PCs publizieren. Von aussen geht es
+    # ausschliesslich ueber Tailscale (tailscale serve), nie offen.
+    ports: ["127.0.0.1:8787:8787"]
+    volumes: ["bridge-data:/data"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # OpenCode laeuft auf dem Host (opencode serve, Port 4096).
+    # OPENCODE_URL in .env dann auf http://host.docker.internal:4096 setzen.
+    extra_hosts: ["host.docker.internal:host-gateway"]
+volumes: {bridge-data: {}}

@@ -1,0 +1,15 @@
+GO ?= go
+
+.PHONY: build test test-race vet fmt run
+build:
+	$(GO) build -trimpath -o bridge .
+test:
+	$(GO) test ./... -count=1
+test-race:
+	$(GO) test ./... -count=1 -race
+vet:
+	$(GO) vet ./...
+fmt:
+	$(GO) fmt ./...
+run: build
+	./bridge serve
