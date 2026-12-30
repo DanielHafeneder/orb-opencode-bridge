@@ -1,110 +1,260 @@
 # Orb <-> OpenCode Bridge (Go)
 
-Direkter Webhook-Kanal zwischen **Orb** und **OpenCode** auf Bros
-ThinkCentre Mini-PC – ohne Telegram. Beide Richtungen:
+Direkter Webhook-Kanal zwischen **Muse (Orb)** und **OpenCode** auf Bros
+Debian-Server – ohne Telegram, ohne Shell-Zugriff für Muse. Beide Richtungen:
 
-- **Orb → OpenCode:** Orb schickt einen Prompt, die Bridge stellt ihn an
-  `opencode serve` zu (neue oder bestehende Session). Das Ergebnis landet
-  als `opencode_result` wieder in der Orb-Queue.
-- **OpenCode → Orb:** OpenCode (oder ein Skript daneben) schickt ein
-  Ereignis, Orb holt es per Claim ab und bestätigt per Ack.
+- **Muse → OpenCode:** Muse schickt eine Aufgabe, die Bridge stellt sie an
+  `opencode serve` zu (neue oder eigene bestehende Session). Das Ergebnis
+  landet als `opencode_result` wieder in der `to_orb`-Queue.
+- **OpenCode → Muse:** OpenCode (oder ein Skript daneben) schickt ein
+  Ergebnis/Ereignis, Muse holt es per Claim ab und bestätigt per Ack/Nack.
 
-Nur Standardbibliothek, ein statisches Binary, keine Abhängigkeiten.
+Nur Standardbibliothek, ein statisches Binary, keine Abhängigkeiten,
+kein `exec.Command`, keine Shell und kein beliebiger
+Host-Dateisystemzugriff über die HTTP-API. Die Bridge selbst benötigt
+selbstverständlich Dateizugriff auf ihr dediziertes Queue-Volume
+(`/data`, nur dort, siehe unten).
 
-## Sicherheit (Deep Analysis)
+## Rollenbasierte Berechtigungen
 
-- **Nur localhost/Tailscale:** Die Bridge verweigert den Start auf anderen
-  Adressen als Loopback oder Tailscale-IP (100.64.0.0/10, fd7a:115c:a1e0::/48).
-  `0.0.0.0` geht nur mit `BRIDGE_ALLOW_ANY_BIND=1` im Container, dessen Port
-  Compose nur auf `127.0.0.1` des Hosts publiziert.
-- **HMAC-Signatur Pflicht** für alles außer `GET /health`:
-  `X-Signature: sha256=HMAC(secret, timestamp + "." + nonce + "." + body)`
-  mit `X-Timestamp` (±5 Minuten) und einmaliger `X-Nonce` – abgefangene
-  Requests lassen sich nicht erneut einspielen (Replay-Schutz). Eine Nonce
-  wird erst nach gültiger Signatur verbraucht, Angreifer ohne Secret können
-  keine Nonces „verbrennen".
-- **Geheimnis mind. 32 Zeichen**, nur in `.env` auf dem Mini-PC, nie im Repo.
-  OpenCode-Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
-- Body-Limit (256 KiB), Rate-Limit pro IP, strenge Payload-Validierung,
-  Queue-Obergrenze, OpenCode-Client folgt keinen Redirects auf fremde Hosts
-  (Basic-Auth würde sonst mitwandern), Retry nur bei 5xx/429/Netzwerk,
-  nicht bei 4xx.
-- Container: `scratch`-Image, Non-Root, read-only, alle Capabilities weg.
+Zwei getrennte HMAC-Secrets, serverseitig pro Route geprüft. Die Rolle
+ergibt sich nur daraus, welches Secret die Signatur verifiziert – sie kann
+nicht per Header oder Payload behauptet werden. Eine gültige Signatur der
+falschen Rolle ergibt **403**, eine ungültige **401**.
+
+| Route | Muse (`BRIDGE_MUSE_HMAC_SECRET`) | OpenCode (`BRIDGE_OPENCODE_HMAC_SECRET`) |
+|---|---|---|
+| `POST /webhook/orb` (Aufgabe an OpenCode) | ✅ | ❌ 403 |
+| `POST /webhook/opencode` (Ergebnis an Muse) | ❌ 403 | ✅ |
+| `POST /queue/claim` nur `direction=to_orb` | ✅ (`to_opencode` = 403) | ❌ 403 |
+| `POST /queue/ack` / `/queue/nack` nur `to_orb`-IDs | ✅ (`to_opencode`-ID = 403) | ❌ 403 |
+| `GET /health` | offen, keine Details | offen, keine Details |
+
+Es gibt bewusst **keine** Queue-Liste, **keine** Metrics und keine sonstige
+Verwaltungsroute über HTTP (404 für beide Rollen). Muse kann `to_opencode`
+weder lesen noch manipulieren, OpenCode kann keine Aufgaben im Namen von
+Muse einreichen und nichts claimen/bestätigen. `compact` ist eine rein
+lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
+
+## Sicherheit
+
+- **Signatur v2:** `X-Signature: sha256=HMAC-SHA256(secret, "v2\n" + METHODE
+  + "\n" + PFAD+QUERY + "\n" + Timestamp + "\n" + Nonce + "\n" + Body)`,
+  MAC-Vergleich in konstanter Zeit (`hmac.Equal`). Methode+Ziel sind
+  mit-signiert: keine Übertragung auf andere Endpunkte, altes Schema wird
+  abgelehnt. `X-Timestamp` ±5 Minuten, einmalige `X-Nonce` pro Rolle
+  (Replay-Schutz, Nonce wird erst nach gültiger Signatur verbraucht).
+  Verbrauchte Nonces werden persistent in einer kleinen JSONL-Datei im
+  Queue-Volume gespeichert (nur SHA-256-Hash aus Rolle+Nonce, `0600`,
+  fsync vor Antwort, Ablauf nach dem Replay-Fenster, Kompaktierung),
+  damit ein Neustart innerhalb des Fensters keinen Replay erlaubt.
+  Schlägt das Schreiben fehl, wird der Request fail-closed abgelehnt.
+  Annahme: genau eine Bridge-Instanz pro Volume.
+- **Secrets:** je Rolle mind. 32 Zeichen, müssen verschieden sein (Start
+  verweigert sonst), nur in `.env` auf dem Host (Dateirechte 600), nie im
+  Repo. Muse-Secret kennt nur die Muse-Seite, OpenCode-Secret nur die
+  OpenCode-Seite; der Bridge-Server kennt beide zum Verifizieren.
+- **Strikte Payloads:** nur erlaubte JSON-Felder (unbekannte = 400, kein
+  Einschmuggeln von `tools`/`direction`/…), nur ein JSON-Objekt,
+  `Content-Type: application/json`, keine Query-Parameter auf geschützten
+  Routen, Body-Limit 256 KiB, Rate-Limit pro IP, Queue-Obergrenze.
+  `kind` ist pro Route fixiert (`prompt` bzw. `event`/`result`);
+  `opencode_result` ist intern und extern nicht fälschbar.
+- **Sessions:** Muse darf nur Session-IDs fortsetzen, die diese Bridge
+  selbst zugestellt hat – keine fremden/erratenen OpenCode-Sessions.
+- **OpenCode-Anbindung:** nur `http://127.0.0.1:4096` (Loopback, Port 4096,
+  kein Pfad/Query/Userinfo – sonst Startverweigerung), nur definierte
+  HTTP-API (`POST /session`, `POST /session/{id}/message` mit reinem
+  Text-Part, `GET /global/health`), keine Redirects auf fremde Hosts,
+  Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
+  Ist `OPENCODE_URL` gesetzt, ist das Passwort Pflicht: fehlend/leer
+  verweigert den Start, und der Client sendet niemals ohne Basic Auth.
+- **Logging/Fehler:** keine Secrets, keine Prompts, keine OpenCode-
+  Antwort-Bodies in Logs oder Fehlermeldungen; generische Fehlertexte
+  (durch Test mit Markern für Prompt/Antwort/Secrets abgesichert).
+- **Queue-Volume:** Kein beliebiger Host-Dateisystemzugriff über die
+  HTTP-API – keine Route liest/schreibt Host-Pfade. Die Bridge selbst
+  braucht aber Dateizugriff auf ihr dediziertes Queue-Volume `/data`
+  (Queue-Datei `0600`). Das Image enthält `/data` mit `0700` und
+  Eigentümer `65534:65534`; ein frisches benanntes Docker-Volume
+  übernimmt Eigentum/Rechte beim ersten Start, sodass der Non-Root-
+  Prozess (UID 65534) die Queue anlegen kann – ohne root und ohne
+  offene Rechte.
+- **Netzwerk:** Bridge lauscht erzwungen nur auf Loopback `127.0.0.1:8787`
+  (anderer Host/Port = Startverweigerung). Container: `scratch`-Image ohne
+  Shell, Non-Root (65534), read-only Root-FS, alle Capabilities entfernt,
+  `no-new-privileges`, nur das Queue-Volume `/data` gemountet. Compose
+  nutzt Host-Netzwerk, damit Loopback 8787/4096 auf dem Host gilt; kein
+  Port-Publishing ins LAN.
+
+### Tailscale Serve (externer Port: 443)
+
+```sh
+tailscale serve --bg --https=443 8787
+tailscale serve status
+```
+
+`--bg` schreibt die Freigabe persistent (überlebt Neustart). Die `8787`
+ist der **lokale** Ziel-Port (`http://127.0.0.1:8787`); nach außen, also
+innerhalb des Tailnets, ist die Bridge unter
+`https://<maschine>.<tailnet>.ts.net` auf **Port 443** (HTTPS-Standard,
+kein Port-Suffix in der URL) erreichbar. Voraussetzung: MagicDNS und
+HTTPS-Zertifikate im Tailnet aktiviert, Tailnet-Policy erlaubt dem
+Claude-Gerät TCP 443 auf diese Maschine. **Niemals `tailscale funnel`** –
+das wäre öffentlich. Deaktivieren: `tailscale serve --https=443 off`.
+
+## Ehrliche Grenze: Prompt ≠ Sandbox
+
+Die Rollentrennung verhindert zuverlässig, dass Muse über die Bridge
+etwas anderes tut als Aufgaben senden und `to_orb` abholen – kein Shell-,
+Datei- oder Verwaltungszugriff über die Bridge-API, keine fremden
+Sessions, keine Richtungs-Umgehung. Was sie **nicht** verhindern kann:
+Der Prompt selbst ist eine Anweisung an den OpenCode-Agenten. Wenn
+OpenCode auf dem Host mit Shell-/Datei-Tools und weitreichenden Rechten
+läuft, kann eine Aufgabe (gewollt oder per Prompt-Injection in
+Aufgabentexten) OpenCode zu Aktionen außerhalb der Bridge veranlassen.
+Die eigentliche Grenze muss deshalb in OpenCode selbst liegen:
+Tool-/Permission-Konfiguration restriktiv (z. B. Bash/Edit nur im
+Arbeitsverzeichnis oder ganz aus), eigener unprivilegierter User,
+abgegrenztes Workspace, keine Secrets im OpenCode-Umfeld, die Muse
+nicht sehen darf. Die Bridge ist die Tür mit zwei Schlüsseln – was
+OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
 
 ## Zuverlässigkeit
 
 - **Persistente Queue** als append-only JSONL-Log mit `fsync` vor jeder
   Erfolgsantwort; Neustart stellt den Zustand per Replay wieder her.
-  Eine abgerissene letzte Zeile (Absturz) wird toleriert.
-- **At-least-once:** Claim mit Lease (Sichtbarkeits-Timeout), Ack/Nack,
-  Dead-Letter nach `BRIDGE_MAX_ATTEMPTS` Fehlversuchen statt Endlosschleife.
-- **Idempotenz:** `idempotency_key` im Payload verhindert Doppelzustellung
-  bei Wiederholungen – auch über Neustarts hinweg.
+  Nur eine abgerissene, nicht mit Newline abgeschlossene letzte Zeile
+  (Absturz mitten im Schreiben) wird toleriert; eine fehlerhafte Zeile
+  innerhalb des Logs ist ein klarer Startfehler (Zeilennummer, kein
+  Inhalt), statt stillschweigend übersprungen zu werden.
+- **Fail-closed-Persistenz:** In-Memory nur bei explizit leerem Pfad
+  oder `:memory:`. Bei persistenten Pfaden führt jeder Schreib-,
+  Partial-Write-, fsync-, Rename- oder Wiederöffnungsfehler (Queue
+  und Nonce-Store) in einen dauerhaften Fehlerzustand: alle weiteren
+  Schreib-/Nonce-Operationen schlagen fehl, keine Erfolgsantwort
+  ohne gesicherte Persistenz, kein Weiterbetrieb ohne Replay-Schutz.
+  Bereits bestätigte Daten bleiben im Log und sind nach Neustart da.
+- **Zustellsemantik (keine blinden Prompt-Retries):** Nur idempotente
+  GETs werden wiederholt, POSTs (Session/Prompt) nie. Eindeutig nicht
+  zugestellt (Verbindungsaufbau fehlgeschlagen, HTTP 4xx außer 408)
+  wird per Nack erneut versucht bzw. dead-lettered. Unbekanntes
+  Ergebnis (Timeout/Verbindungsabbruch nach Senden, 408/5xx, verlorene
+  oder kaputte Antwort) heißt: Prompt wurde evtl. bereits ausgeführt,
+  Status `unknown`, **kein** automatischer Retry durch Client oder
+  Worker, manuelle Klärung nötig. Vor jedem Prompt-POST wird der
+  Zustand `sending` persistent geschrieben und fsync-gesichert; erst
+  danach darf gesendet werden, Erfolg wird `delivered`, unklares
+  Ergebnis `unknown`. Kann `delivered`/`unknown` wegen eines
+  Persistenzfehlers nicht gespeichert werden oder stürzt die Bridge
+  in `sending` ab, macht die Recovery beim Neustart daraus dauerhaft
+  `unknown` – auch nach Lease-Ablauf wird nie erneut zugestellt, ganz
+  ohne RAM-Guard. Schlägt schon das Persistieren von `sending` fehl,
+  erfolgt kein POST. Claim mit Lease, Ack/Nack,
+  Dead-Letter nach `BRIDGE_MAX_ATTEMPTS` eindeutigen Fehlversuchen.
+- **Ressourcenbegrenzung:** `BRIDGE_MAX_QUEUE_ITEMS` zählt aktive
+  (pending+claimed+sending) Items, `BRIDGE_MAX_STORED_QUEUE_ITEMS` (Standard
+  20000) alle gespeicherten inkl. done/delivered/dead, und
+  `BRIDGE_MAX_QUEUE_LOG_BYTES` (Standard 64 MiB) die Log-Dateigröße.
+  An einer Grenze wird erst kompaktiert; entfernt werden dabei nur
+  abgelaufene Einträge (`BRIDGE_DONE_RETENTION_DAYS`, Standard 7 Tage;
+  `BRIDGE_DEAD_LETTER_RETENTION_DAYS`, Standard 30 Tage), pending/
+  claimed nie. Reicht das nicht, wird die neue Nachricht mit 503
+  abgelehnt – keine stillschweigende Löschung, keine verlorene
+  Nachricht. Status-Events an der Log-Grenze lösen ebenfalls erst
+  eine Kompaktierung der Historie aus.
+- **Idempotenz:** `idempotency_key` pro Richtung genamespaced, verhindert
+  Doppelzustellung und ID-Leaks zwischen den Richtungen.
 - Worker stellt `to_opencode`-Prompts im Hintergrund zu; optional
-  synchron mit `BRIDGE_OPENCODE_WAIT=1` (bei Fehler bleibt die Nachricht
-  trotzdem in der Queue).
-- Tägliche Log-Kompaktierung, `GET /metrics` (signiert) für Zähler/Queue.
+  synchron mit `BRIDGE_OPENCODE_WAIT=1`. Tägliche Log-Kompaktierung.
 
-## Start auf dem Mini-PC
+## Start auf dem Debian-Host
 
-1. OpenCode starten (Passwort setzen):
+1. OpenCode nur lokal starten (Passwort setzen):
    ```sh
    OPENCODE_SERVER_PASSWORD='...' opencode serve --hostname 127.0.0.1 --port 4096
    ```
-2. `.env.example` nach `.env` kopieren, Geheimnis erzeugen
-   (`openssl rand -hex 32`) und eintragen. Im Docker-Betrieb
-   `OPENCODE_URL=http://host.docker.internal:4096` setzen.
+2. `.env.example` nach `.env` kopieren (`chmod 600 .env`), **zwei**
+   verschiedene Secrets erzeugen (je `openssl rand -hex 32`) und eintragen:
+   `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_OPENCODE_HMAC_SECRET`.
 3. `docker compose up -d --build`
-4. Tailscale auf dem Mini-PC installieren und die Bridge **nur im Tailnet**
-   freigeben, z. B. `tailscale serve --bg 8787`. Niemals Funnel/öffentlich.
+4. Tailscale Serve wie oben (`--https=443`, Ziel 8787), **kein Funnel**.
 
-Ohne Docker: `go build -o bridge . && ./bridge serve` (Go ≥ 1.24).
+Ohne Docker: `go build -o bridge . && ./bridge serve` (Go ≥ 1.24),
+`BRIDGE_DB` dann auf einen lokalen Pfad setzen.
 
 ## Benutzen (CLI im selben Binary)
 
 ```sh
-export BRIDGE_HMAC_SECRET='...'          # dasselbe wie in .env
-export BRIDGE_URL='http://127.0.0.1:8787' # oder Tailscale-Adresse
-./bridge send-opencode "Baue Feature X und melde dich"   # Orb -> OpenCode
-./bridge send-orb "Build fertig, PR #12 offen"           # OpenCode -> Orb
-./bridge poll to_orb        # nächste Nachricht claimen
-./bridge ack <id>           # erledigt markieren
-./bridge compact            # Queue-Log kompaktieren
+# Muse-Seite (nur Muse-Secret):
+export BRIDGE_MUSE_HMAC_SECRET='...'
+./bridge send-opencode "Baue Feature X und melde dich"
+./bridge poll            # nächste to_orb-Nachricht claimen (nur to_orb)
+./bridge ack <id>
+# OpenCode-Seite (nur OpenCode-Secret):
+export BRIDGE_OPENCODE_HMAC_SECRET='...'
+./bridge send-orb "Build fertig, PR #12 offen"
+# Nur lokal auf dem Host (Verwaltung, kein HTTP):
+./bridge compact
 ```
+
+`BRIDGE_URL` Standard `http://127.0.0.1:8787`, von der Muse-Seite die
+Tailscale-Serve-URL `https://<maschine>.<tailnet>.ts.net` (Port 443).
 
 ## HTTP-API
 
-Alle Endpunkte außer `/health` brauchen die drei Signatur-Header
-(siehe oben). Antworten sind JSON.
+Alle Endpunkte außer `/health` brauchen die drei Signatur-Header der
+jeweiligen Rolle. Antworten sind JSON.
 
-| Methode | Pfad | Zweck |
-|---|---|---|
-| GET | `/health` | Lebenszeichen |
-| POST | `/webhook/orb` | Orb → OpenCode: `{"kind":"prompt","prompt":"...","session_id":"?","idempotency_key":"?"}` → `202 {"queued":"<id>"}` |
-| POST | `/webhook/opencode` | OpenCode → Orb: `{"kind":"event","text":"..."}` → `202` |
-| GET | `/queue?direction=to_orb&status=pending&limit=50` | Queue ansehen |
-| POST | `/queue/claim` | `{"direction":"to_orb","lease_seconds":300}` → älteste Nachricht oder `{"item":null}` |
-| POST | `/queue/ack` | `{"id":"..."}` erledigt |
-| POST | `/queue/nack` | `{"id":"...","error":"..."}` zurück in die Queue / Dead-Letter |
-| GET | `/metrics` | Zähler und Queue-Stand |
+| Methode | Pfad | Rolle | Zweck |
+|---|---|---|---|
+| GET | `/health` | – | Lebenszeichen |
+| POST | `/webhook/orb` | Muse | `{"kind":"prompt","prompt":"...","session_id":"?","idempotency_key":"?"}` → `202` |
+| POST | `/webhook/opencode` | OpenCode | `{"kind":"event"\|"result","text":"..."}` → `202` |
+| POST | `/queue/claim` | Muse | `{"direction":"to_orb","lease_seconds":300}` → älteste Nachricht oder `{"item":null}` |
+| POST | `/queue/ack` | Muse | `{"id":"..."}` nur `to_orb` |
+| POST | `/queue/nack` | Muse | `{"id":"...","error":"..."}` nur `to_orb` |
 
 ## Tests
 
 ```sh
-go test ./... -count=1        # Unit- + Integrations-Tests, Mock-OpenCode
-go test ./... -race           # Race-Detector
+go test ./... -count=1
+go test ./... -race
 go vet ./...
+make docker-test   # echter Docker-Test mit frischem Volume
 ```
 
-Abgedeckt u. a.: HMAC/Replay/Stale/Nonce, Queue-Persistenz + Replay +
-abgerissene Zeile, Claim-Lease, Dead-Letter, Idempotenz, Konkurrenz
-(8×50 parallele Adds), beide Webhook-Richtungen Ende-zu-Ende, Worker-
-Zustellung + Ergebnis-Feedback, OpenCode-Retry-Verhalten, Bind-Regeln,
-Rate-Limit, Body-Limit, Fuzz-Seeds für den Verifier.
+Der Docker-Integrationstest (`scripts/docker-integration-test.sh`)
+baut das Image, startet die Bridge mit komplett frischem benanntem
+Volume (UID 65534, read-only, `cap_drop: ALL`), sendet signiert ein
+Ergebnis, startet den Container neu und liest die Nachricht per Claim
+wieder aus – Queue-Datei erstellen, beschreiben und nach Neustart
+lesen, ohne root und ohne offene Dateirechte.
+
+Abgedeckt u. a.: Queue-Gesamt-/Log-Grenzen und Retention/Kompaktierung
+ohne Datenverlust, OpenCode-Response-Bodies nie in Fehlern und
+Session-ID-Validierung, Nonce-Replay über Neustart (Unit + HTTP),
+Rollen-Happy-Paths, Muse kann `to_opencode` nicht
+claimen/ack/nacken und keine OpenCode-Ereignisse fälschen, OpenCode kann
+keine Aufgaben einreichen und nichts claimen, falsche Secrets, alte
+Timestamps, Replay/Cross-Route/Legacy-Signaturen, ungültige Richtungen/
+Parameter/Felder, Config-Zwang (getrennte Secrets, Loopback 8787/4096),
+Queue-Persistenz/Replay, Claim-Lease, Dead-Letter, Idempotenz,
+Worker-Zustellung + Ergebnis-Feedback, Rate-/Body-Limits, Fuzz-Seeds,
+Doppel-JSON-Ablehnung (zweiter Decode muss `io.EOF` liefern),
+Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 
 ## Konfiguration (Env)
 
-Siehe `.env.example`. Zusätzlich optional: `BRIDGE_MAX_BODY_BYTES`,
-`BRIDGE_MAX_QUEUE_ITEMS`, `BRIDGE_MAX_ATTEMPTS`, `BRIDGE_RATE_PER_MINUTE`,
-`BRIDGE_OPENCODE_WAIT=1`, `BRIDGE_ALLOW_ANY_BIND=1` (nur Container),
-`OPENCODE_SERVER_USERNAME` (Standard `opencode`).
+Siehe `.env.example`. Pflicht: `BRIDGE_MUSE_HMAC_SECRET`,
+`BRIDGE_OPENCODE_HMAC_SECRET` (verschieden, je ≥32 Zeichen). Optional:
+`BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
+`OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
+`OPENCODE_SERVER_PASSWORD` Pflicht), `OPENCODE_SERVER_USERNAME`,
+`BRIDGE_MAX_BODY_BYTES` (≤256 KiB), `BRIDGE_MAX_QUEUE_ITEMS` (aktiv),
+`BRIDGE_MAX_STORED_QUEUE_ITEMS` (gesamt, Standard 20000),
+`BRIDGE_MAX_QUEUE_LOG_BYTES` (Standard 64 MiB),
+`BRIDGE_DONE_RETENTION_DAYS` (7), `BRIDGE_DEAD_LETTER_RETENTION_DAYS`
+(30), `BRIDGE_NONCE_DB` (Standard: `BRIDGE_DB` + `.nonces.jsonl`),
+`BRIDGE_MAX_ATTEMPTS`, `BRIDGE_RATE_PER_MINUTE`, `BRIDGE_OPENCODE_WAIT=1`.
+Das alte gemeinsame `BRIDGE_HMAC_SECRET` wird nicht mehr gelesen.

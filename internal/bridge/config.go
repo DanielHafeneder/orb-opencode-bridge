@@ -14,21 +14,30 @@ import (
 // Config aus Umgebungsvariablen. Geheimnisse nur ueber Env/.env auf dem
 // Mini-PC, niemals im Repo.
 type Config struct {
-	Host           string // Standard 127.0.0.1; Tailscale-IP erlaubt
-	Port           int
-	AllowAnyBind   bool // nur im Container (Port wird auf 127.0.0.1 publiziert)
-	HMACSecret     string
+	Host           string // nur Loopback (127.0.0.1/::1/localhost)
+	Port           int    // fest 8787, nur lokal; Tailnet-Zugriff via Tailscale Serve
+	ClaudeSecret   string // HMAC-Secret der Rolle Muse (Orb)
+	OpenCodeSecret string // HMAC-Secret der Rolle OpenCode, muss anders sein
 	DBPath         string
 	OpenCodeURL    string // leer = nur Queue, kein Forwarding
 	OpenCodeUser   string
 	OpenCodePass   string
 	MaxBodyBytes   int64
-	MaxQueueItems  int
-	MaxAttempts    int
-	ReplayWindow   time.Duration
-	RatePerMinute  int
-	WorkerInterval time.Duration
-	OpenCodeWait   bool // synchron zustellen statt Worker
+	MaxQueueItems  int // aktive (pending+claimed+sending) Items
+	// Ressourcenbegrenzung der Queue (Review e05b94b): Gesamtzahl
+	// gespeicherter Items inkl. done/delivered/dead, maximale
+	// Log-Dateigroesse und Aufbewahrung fuer Dead-Letter bzw.
+	// erledigte Eintraege. 0 = Standardwert (siehe Validate/Queue).
+	MaxStoredQueueItems int
+	MaxQueueLogBytes    int64
+	DeadLetterRetention time.Duration
+	DoneRetention       time.Duration
+	NonceDBPath         string // leer = neben BRIDGE_DB abgeleitet
+	MaxAttempts         int
+	ReplayWindow        time.Duration
+	RatePerMinute       int
+	WorkerInterval      time.Duration
+	OpenCodeWait        bool // synchron zustellen statt Worker
 }
 
 func envOr(key, def string) string {
@@ -71,22 +80,43 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxStored, err := envInt("BRIDGE_MAX_STORED_QUEUE_ITEMS", 20000)
+	if err != nil {
+		return nil, err
+	}
+	maxLogBytes, err := envInt("BRIDGE_MAX_QUEUE_LOG_BYTES", 64*1024*1024)
+	if err != nil {
+		return nil, err
+	}
+	deadDays, err := envInt("BRIDGE_DEAD_LETTER_RETENTION_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
+	doneDays, err := envInt("BRIDGE_DONE_RETENTION_DAYS", 7)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
-		Host:           envOr("BRIDGE_HOST", "127.0.0.1"),
-		Port:           port,
-		AllowAnyBind:   os.Getenv("BRIDGE_ALLOW_ANY_BIND") == "1",
-		HMACSecret:     os.Getenv("BRIDGE_HMAC_SECRET"),
-		DBPath:         envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
-		OpenCodeURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
-		OpenCodeUser:   envOr("OPENCODE_SERVER_USERNAME", "opencode"),
-		OpenCodePass:   os.Getenv("OPENCODE_SERVER_PASSWORD"),
-		MaxBodyBytes:   int64(maxBody),
-		MaxQueueItems:  maxItems,
-		MaxAttempts:    maxAttempts,
-		ReplayWindow:   5 * time.Minute,
-		RatePerMinute:  rate,
-		WorkerInterval: 2 * time.Second,
-		OpenCodeWait:   os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
+		Host:                envOr("BRIDGE_HOST", "127.0.0.1"),
+		Port:                port,
+		ClaudeSecret:        os.Getenv("BRIDGE_MUSE_HMAC_SECRET"),
+		OpenCodeSecret:      os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
+		DBPath:              envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
+		OpenCodeURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
+		OpenCodeUser:        envOr("OPENCODE_SERVER_USERNAME", "opencode"),
+		OpenCodePass:        os.Getenv("OPENCODE_SERVER_PASSWORD"),
+		MaxBodyBytes:        int64(maxBody),
+		MaxQueueItems:       maxItems,
+		MaxStoredQueueItems: maxStored,
+		MaxQueueLogBytes:    int64(maxLogBytes),
+		DeadLetterRetention: time.Duration(deadDays) * 24 * time.Hour,
+		DoneRetention:       time.Duration(doneDays) * 24 * time.Hour,
+		NonceDBPath:         strings.TrimSpace(os.Getenv("BRIDGE_NONCE_DB")),
+		MaxAttempts:         maxAttempts,
+		ReplayWindow:        5 * time.Minute,
+		RatePerMinute:       rate,
+		WorkerInterval:      2 * time.Second,
+		OpenCodeWait:        os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -95,35 +125,96 @@ func LoadConfig() (*Config, error) {
 }
 
 func (c *Config) Validate() error {
-	if len(c.HMACSecret) < 32 {
-		return errors.New("BRIDGE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
+	if len(c.ClaudeSecret) < 32 {
+		return errors.New("BRIDGE_MUSE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
-	if c.Port < 1 || c.Port > 65535 {
-		return fmt.Errorf("BRIDGE_PORT ungueltig: %d", c.Port)
+	if len(c.OpenCodeSecret) < 32 {
+		return errors.New("BRIDGE_OPENCODE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
-	if c.MaxBodyBytes < 1024 || c.MaxBodyBytes > 16*1024*1024 {
-		return fmt.Errorf("BRIDGE_MAX_BODY_BYTES ausserhalb 1KiB..16MiB: %d", c.MaxBodyBytes)
+	if c.ClaudeSecret == c.OpenCodeSecret {
+		return errors.New("BRIDGE_MUSE_HMAC_SECRET und BRIDGE_OPENCODE_HMAC_SECRET muessen verschieden sein (Rollentrennung)")
 	}
-	if err := ValidateBindHost(c.Host, c.AllowAnyBind); err != nil {
+	if c.Port != 8787 {
+		return fmt.Errorf("BRIDGE_PORT muss 8787 sein (lokaler Bridge-Port, Tailnet extern 443 via Tailscale Serve): %d", c.Port)
+	}
+	if c.MaxBodyBytes < 1024 || c.MaxBodyBytes > 256*1024 {
+		return fmt.Errorf("BRIDGE_MAX_BODY_BYTES ausserhalb 1KiB..256KiB: %d", c.MaxBodyBytes)
+	}
+	if c.MaxQueueItems < 1 || c.MaxQueueItems > 100000 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_ITEMS ausserhalb 1..100000: %d", c.MaxQueueItems)
+	}
+	// 0 bedeutet Standardwert; negative oder absurde Werte sind Fehler.
+	if c.MaxStoredQueueItems < 0 || c.MaxStoredQueueItems > 1000000 {
+		return fmt.Errorf("BRIDGE_MAX_STORED_QUEUE_ITEMS ausserhalb 0..1000000: %d", c.MaxStoredQueueItems)
+	}
+	if c.MaxStoredQueueItems > 0 && c.MaxStoredQueueItems < c.MaxQueueItems {
+		return errors.New("BRIDGE_MAX_STORED_QUEUE_ITEMS muss >= BRIDGE_MAX_QUEUE_ITEMS sein (Gesamtgrenze inkl. erledigter/dead Items)")
+	}
+	if c.MaxQueueLogBytes < 0 || c.MaxQueueLogBytes > 4*1024*1024*1024 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_LOG_BYTES ausserhalb 0..4GiB: %d", c.MaxQueueLogBytes)
+	}
+	if c.MaxQueueLogBytes > 0 && c.MaxQueueLogBytes < 16*1024 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_LOG_BYTES zu klein (mind. 16KiB): %d", c.MaxQueueLogBytes)
+	}
+	if c.DeadLetterRetention < 0 || c.DeadLetterRetention > 3650*24*time.Hour {
+		return errors.New("BRIDGE_DEAD_LETTER_RETENTION_DAYS ausserhalb 0..3650")
+	}
+	if c.DoneRetention < 0 || c.DoneRetention > 3650*24*time.Hour {
+		return errors.New("BRIDGE_DONE_RETENTION_DAYS ausserhalb 0..3650")
+	}
+	if c.MaxAttempts < 1 || c.MaxAttempts > 20 {
+		return fmt.Errorf("BRIDGE_MAX_ATTEMPTS ausserhalb 1..20: %d", c.MaxAttempts)
+	}
+	if c.RatePerMinute < 1 || c.RatePerMinute > 10000 {
+		return fmt.Errorf("BRIDGE_RATE_PER_MINUTE ausserhalb 1..10000: %d", c.RatePerMinute)
+	}
+	if err := ValidateBindHost(c.Host); err != nil {
 		return err
 	}
 	if c.OpenCodeURL != "" {
-		u, err := url.Parse(c.OpenCodeURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("OPENCODE_URL ungueltig: %q", c.OpenCodeURL)
+		if err := ValidateOpenCodeURL(c.OpenCodeURL); err != nil {
+			return err
 		}
-		if u.User != nil {
-			return errors.New("OPENCODE_URL darf keine Zugangsdaten enthalten (Passwort nur ueber OPENCODE_SERVER_PASSWORD)")
+		// Mit OpenCode-Anbindung ist Basic Auth Pflicht: ohne Passwort
+		// wuerde die Bridge versehentlich unauthentifiziert mit
+		// OpenCode sprechen. Fehlermeldung ohne Passwortwert.
+		if strings.TrimSpace(c.OpenCodePass) == "" {
+			return errors.New("OPENCODE_SERVER_PASSWORD fehlt oder leer (Pflicht, wenn OPENCODE_URL gesetzt ist)")
 		}
 	}
 	return nil
 }
 
-// ValidateBindHost: Bridge darf nur auf Loopback oder Tailscale-Adressen
-// (CGNAT 100.64.0.0/10 bzw. Tailscale-IPv6 fd7a:115c:a1e0::/48) lauschen.
-// 0.0.0.0 nur mit ausdruecklichem BRIDGE_ALLOW_ANY_BIND=1 (Docker-Container,
-// dessen Port nur auf 127.0.0.1 des Hosts publiziert wird).
-func ValidateBindHost(host string, allowAny bool) error {
+// ValidateOpenCodeURL: OpenCode darf ausschliesslich lokal auf
+// 127.0.0.1:4096 (bzw. ::1/localhost:4096) angesprochen werden. Kein
+// anderer Host, kein anderer Port, kein Pfad/Query/Userinfo. So kann die
+// Bridge nicht als SSRF-Proxy auf andere Dienste des Hosts zeigen.
+func ValidateOpenCodeURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return fmt.Errorf("OPENCODE_URL ungueltig: %q (erwartet http://127.0.0.1:4096)", raw)
+	}
+	if u.User != nil {
+		return errors.New("OPENCODE_URL darf keine Zugangsdaten enthalten (Passwort nur ueber OPENCODE_SERVER_PASSWORD)")
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("OPENCODE_URL darf keinen Pfad/Query/Fragment enthalten")
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return fmt.Errorf("OPENCODE_URL Host muss Loopback sein (127.0.0.1/::1/localhost), nicht %q", host)
+	}
+	if u.Port() != "4096" {
+		return fmt.Errorf("OPENCODE_URL Port muss 4096 sein, nicht %q", u.Port())
+	}
+	return nil
+}
+
+// ValidateBindHost: Die Bridge lauscht ausschliesslich auf Loopback.
+// Tailnet-Zugriff entsteht nur ueber Tailscale Serve (extern HTTPS 443,
+// intern Proxy auf 127.0.0.1:8787), niemals direkt auf einer LAN-,
+// Tailscale- oder 0.0.0.0-Adresse und niemals per Funnel.
+func ValidateBindHost(host string) error {
 	if host == "localhost" {
 		return nil
 	}
@@ -134,25 +225,32 @@ func ValidateBindHost(host string, allowAny bool) error {
 	if ip.IsLoopback() {
 		return nil
 	}
-	if ip.IsUnspecified() {
-		if allowAny {
-			return nil
-		}
-		return errors.New("BRIDGE_HOST=0.0.0.0 verboten (nur localhost/Tailscale; im Container BRIDGE_ALLOW_ANY_BIND=1 setzen)")
-	}
-	if isTailscaleIP(ip) {
-		return nil
-	}
-	return fmt.Errorf("BRIDGE_HOST %s ist weder Loopback noch Tailscale-IP", host)
+	return fmt.Errorf("BRIDGE_HOST %s ist kein Loopback (nur 127.0.0.1/::1/localhost; Tailnet via Tailscale Serve)", host)
 }
 
-func isTailscaleIP(ip net.IP) bool {
-	if ip4 := ip.To4(); ip4 != nil {
-		// 100.64.0.0/10
-		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+// QueueOptions liefert die Ressourcenbegrenzung der Queue mit
+// Standardwerten fuer nicht gesetzte (0-)Felder.
+func (c *Config) QueueOptions() QueueOptions {
+	return QueueOptions{
+		MaxActiveItems:      c.MaxQueueItems,
+		MaxStoredItems:      c.MaxStoredQueueItems,
+		MaxLogBytes:         c.MaxQueueLogBytes,
+		DeadLetterRetention: c.DeadLetterRetention,
+		DoneRetention:       c.DoneRetention,
 	}
-	// fd7a:115c:a1e0::/48
-	return len(ip) == net.IPv6len && ip[0] == 0xfd && ip[1] == 0x7a && ip[2] == 0x11 && ip[3] == 0x5c && ip[4] == 0xa1 && ip[5] == 0xe0
+}
+
+// NoncePath: persistente Nonce-Datei. Standard ist neben der
+// Queue-Datei im selben dedizierten Volume; bei :memory:-Queue
+// gibt es keine Persistenz (nur Tests).
+func (c *Config) NoncePath() string {
+	if c.NonceDBPath != "" {
+		return c.NonceDBPath
+	}
+	if c.DBPath == "" || c.DBPath == ":memory:" {
+		return ":memory:"
+	}
+	return c.DBPath + ".nonces.jsonl"
 }
 
 func (c *Config) Addr() string {

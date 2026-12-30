@@ -13,8 +13,9 @@ import (
 	"time"
 )
 
-// Client ist der signierende HTTP-Client fuer die Bridge-CLI
-// (Orb-Seite und OpenCode-Seite benutzen denselben Code).
+// Client ist der signierende HTTP-Client fuer die Bridge-CLI. Jede Seite
+// benutzt ihr eigenes Rollen-Secret (Muse bzw. OpenCode); der Client
+// kennt nur das Secret seiner eigenen Rolle.
 type Client struct {
 	Base   string
 	Secret string
@@ -56,7 +57,7 @@ func (c *Client) Do(ctx context.Context, method, path string, payload any) (int,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(HeaderTimestamp, strconv.FormatInt(ts, 10))
 	req.Header.Set(HeaderNonce, nonce)
-	req.Header.Set(HeaderSignature, Sign(c.Secret, ts, nonce, body))
+	req.Header.Set(HeaderSignature, SignRequest(c.Secret, method, path, ts, nonce, body))
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("Bridge nicht erreichbar: %w", err)

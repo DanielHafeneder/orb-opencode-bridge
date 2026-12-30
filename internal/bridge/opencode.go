@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -52,23 +53,73 @@ func NewOpenCodeClient(base, username, password string) *OpenCodeClient {
 }
 
 // HTTPError mit Statuscode, damit Retry-Logik 4xx (nicht wiederholen)
-// von 5xx/Netzwerk (wiederholen) unterscheiden kann.
+// von 5xx/Netzwerk (wiederholen) unterscheiden kann. Der Antwort-Body
+// wird bewusst nicht mitgefuehrt/geloggt (koennte Prompt-Inhalte oder
+// interne Details enthalten).
 type HTTPError struct {
 	Status int
-	Body   string
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("OpenCode HTTP %d: %s", e.Status, e.Body)
+	return fmt.Sprintf("OpenCode HTTP %d", e.Status)
 }
 
 func (e *HTTPError) Retryable() bool {
 	return e.Status >= 500 || e.Status == http.StatusTooManyRequests
 }
 
+// ErrDeliveryUnknown: Prompt wurde moeglicherweise bereits von
+// OpenCode verarbeitet, Antwort ging aber verloren / Ergebnis unklar.
+// Niemals automatisch erneut ausfuehren; manuelle Klaerung noetig.
+var ErrDeliveryUnknown = errors.New("Zustellergebnis unbekannt")
+
+type DeliveryUnknownError struct{ Cause error }
+
+func (e *DeliveryUnknownError) Error() string {
+	return ErrDeliveryUnknown.Error() + ": " + e.Cause.Error()
+}
+func (e *DeliveryUnknownError) Unwrap() error { return e.Cause }
+func (e *DeliveryUnknownError) Is(target error) bool {
+	return target == ErrDeliveryUnknown
+}
+func IsDeliveryUnknown(err error) bool { return errors.Is(err, ErrDeliveryUnknown) }
+
+// classifyPromptError trennt eindeutig nicht zugestellt (Dial-Fehler
+// vor Verbindungsaufbau, HTTP 4xx ausser 408) von unbekannt (Timeout,
+// Verbindungsabbruch, 408/5xx, kaputte Antwort nach Verarbeitung).
+func classifyPromptError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var he *HTTPError
+	if errors.As(err, &he) {
+		if he.Status < 500 && he.Status != http.StatusRequestTimeout {
+			return err // eindeutig abgelehnt, nicht verarbeitet
+		}
+		return &DeliveryUnknownError{Cause: err}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return err // nie verbunden, Prompt nicht gesendet
+	}
+	if errors.Is(err, errNotSent) {
+		return err
+	}
+	return &DeliveryUnknownError{Cause: err}
+}
+
+var errNotSent = errors.New("nicht gesendet")
+
+// do wiederholt nur idempotente GETs. POSTs (Session/Prompt) werden
+// niemals blind wiederholt: nach Verbindungsabbruch koennte OpenCode
+// den Prompt bereits verarbeitet haben (Mehrfachausfuehrung).
 func (c *OpenCodeClient) do(ctx context.Context, method, path string, payload any) (json.RawMessage, error) {
+	retries := 0
+	if method == http.MethodGet {
+		retries = c.MaxRetries
+	}
 	var lastErr error
-	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= retries; attempt++ {
 		if attempt > 0 {
 			backoff := c.BackoffBase << (attempt - 1)
 			select {
@@ -94,6 +145,12 @@ func (c *OpenCodeClient) do(ctx context.Context, method, path string, payload an
 }
 
 func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payload any) (json.RawMessage, error) {
+	// Zweite Verteidigungslinie neben Config.Validate: niemals ohne
+	// Basic Auth mit OpenCode sprechen, auch bei direkter
+	// Client-Konstruktion. Kein Passwortwert in der Meldung.
+	if strings.TrimSpace(c.Password) == "" {
+		return nil, fmt.Errorf("%w: OPENCODE_SERVER_PASSWORD fehlt oder leer (Basic Auth Pflicht)", errNotSent)
+	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -108,9 +165,7 @@ func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payloa
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.Password != "" {
-		req.SetBasicAuth(c.Username, c.Password)
-	}
+	req.SetBasicAuth(c.Username, c.Password)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("OpenCode nicht erreichbar: %w", err)
@@ -121,11 +176,7 @@ func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payloa
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := strings.TrimSpace(string(raw))
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
-		return nil, &HTTPError{Status: resp.StatusCode, Body: snippet}
+		return nil, &HTTPError{Status: resp.StatusCode}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return json.RawMessage("{}"), nil
@@ -152,6 +203,9 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*P
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("Prompt leer")
 	}
+	if sessionID != "" && !sessionPattern.MatchString(sessionID) {
+		return nil, errors.New("Session-ID ungueltig")
+	}
 	if sessionID == "" {
 		raw, err := c.do(ctx, http.MethodPost, "/session", map[string]any{})
 		if err != nil {
@@ -162,14 +216,21 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*P
 			SessionID string `json:"sessionID"`
 		}
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return nil, fmt.Errorf("Session-Antwort lesen: %w", err)
+			// Generisch, ohne Response-Body (koennte Prompt-Inhalte
+			// oder interne Details enthalten).
+			return nil, errors.New("Session-Antwort ungueltig")
 		}
 		sessionID = s.ID
 		if sessionID == "" {
 			sessionID = s.SessionID
 		}
 		if sessionID == "" {
-			return nil, fmt.Errorf("Session-Antwort ohne ID: %s", string(raw))
+			return nil, errors.New("Session-Antwort ohne ID")
+		}
+		// Von OpenCode gelieferte ID vor jeder Weiterverwendung
+		// (URL-Pfad, Queue, Rueckgabe an Muse) strikt validieren.
+		if !sessionPattern.MatchString(sessionID) {
+			return nil, errors.New("Session-Antwort mit ungueltiger ID")
 		}
 	}
 	path := "/session/" + url.PathEscape(sessionID) + "/message"
@@ -177,7 +238,7 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*P
 		"parts": []map[string]any{{"type": "text", "text": text}},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("Prompt senden: %w", err)
+		return nil, fmt.Errorf("Prompt senden: %w", classifyPromptError(err))
 	}
 	return &PromptResult{SessionID: sessionID, Result: raw}, nil
 }

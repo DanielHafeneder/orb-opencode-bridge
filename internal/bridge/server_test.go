@@ -14,7 +14,7 @@ import (
 
 func testConfig() *Config {
 	return &Config{
-		Host: "127.0.0.1", Port: 8787, HMACSecret: testSecret,
+		Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret,
 		DBPath: ":memory:", MaxBodyBytes: 256 * 1024, MaxQueueItems: 1000,
 		MaxAttempts: 3, ReplayWindow: 5 * time.Minute, RatePerMinute: 10000,
 		WorkerInterval: 10 * time.Millisecond,
@@ -34,6 +34,8 @@ func newTestServer(t *testing.T, cfg *Config, client *OpenCodeClient) (*httptest
 }
 
 // mockOpenCode simuliert `opencode serve`.
+func ocClient(ts *httptest.Server) *Client { return NewClient(ts.URL, testOpenCodeSecret) }
+
 func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 	t.Helper()
 	var prompts []string
@@ -72,7 +74,7 @@ func TestWebhookRequiresAuth(t *testing.T) {
 		t.Fatalf("ohne Signatur: HTTP %d", resp.StatusCode)
 	}
 	// Falsches Secret.
-	bad := NewClient(ts.URL, "falsches-secret-mit-32-zeichen-laenge")
+	bad := NewClient(ts.URL, "falsches-secret-mit-32-zeichen-laenge!")
 	code, _, err := bad.Do(context.Background(), http.MethodPost, "/webhook/opencode", map[string]any{"kind": "event", "text": "hi"})
 	if err != nil || code != http.StatusUnauthorized {
 		t.Fatalf("falsches Secret: code=%d err=%v", code, err)
@@ -80,9 +82,9 @@ func TestWebhookRequiresAuth(t *testing.T) {
 }
 
 func TestOpenCodeToOrbFlow(t *testing.T) {
-	_, q, c := newTestServer(t, testConfig(), nil)
+	ts, q, c := newTestServer(t, testConfig(), nil)
 	ctx := context.Background()
-	code, raw, err := c.Do(ctx, http.MethodPost, "/webhook/opencode", map[string]any{"kind": "event", "text": "Build fertig"})
+	code, raw, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode", map[string]any{"kind": "event", "text": "Build fertig"})
 	if err != nil || code != http.StatusAccepted {
 		t.Fatalf("webhook: code=%d err=%v raw=%s", code, err, raw)
 	}
@@ -112,7 +114,7 @@ func TestOpenCodeToOrbFlow(t *testing.T) {
 func TestOrbToOpenCodeWorkerDelivery(t *testing.T) {
 	oc, prompts := mockOpenCode(t)
 	cfg := testConfig()
-	client := NewOpenCodeClient(oc.URL, "opencode", "")
+	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	_, q, c := newTestServer(t, cfg, client)
 
 	code, raw, err := c.Do(context.Background(), http.MethodPost, "/webhook/orb",
@@ -139,7 +141,7 @@ func TestOrbToOpenCodeWorkerDelivery(t *testing.T) {
 }
 
 func TestOrbWebhookValidation(t *testing.T) {
-	_, _, c := newTestServer(t, testConfig(), nil)
+	ts, _, c := newTestServer(t, testConfig(), nil)
 	ctx := context.Background()
 	// Prompt fehlt.
 	code, _, _ := c.Do(ctx, http.MethodPost, "/webhook/orb", map[string]any{"kind": "prompt"})
@@ -147,7 +149,7 @@ func TestOrbWebhookValidation(t *testing.T) {
 		t.Fatalf("leerer Prompt: HTTP %d", code)
 	}
 	// Ungueltiges kind.
-	code, _, _ = c.Do(ctx, http.MethodPost, "/webhook/opencode", map[string]any{"kind": "BÖSE!"})
+	code, _, _ = ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode", map[string]any{"kind": "BÖSE!", "text": "x"})
 	if code != http.StatusBadRequest {
 		t.Fatalf("ungueltiges kind: HTTP %d", code)
 	}
@@ -156,8 +158,9 @@ func TestOrbWebhookValidation(t *testing.T) {
 func TestBodyTooLarge(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxBodyBytes = 1024
-	_, _, c := newTestServer(t, cfg, nil)
-	code, _, err := c.Do(context.Background(), http.MethodPost, "/webhook/opencode",
+	ts, _, c := newTestServer(t, cfg, nil)
+	_ = c
+	code, _, err := ocClient(ts).Do(context.Background(), http.MethodPost, "/webhook/opencode",
 		map[string]any{"kind": "event", "text": strings.Repeat("x", 5000)})
 	if err != nil {
 		t.Fatal(err)
@@ -167,21 +170,20 @@ func TestBodyTooLarge(t *testing.T) {
 	}
 }
 
-func TestQueueListAndMetricsAuth(t *testing.T) {
-	_, _, c := newTestServer(t, testConfig(), nil)
+func TestQueueListAndMetricsDoNotExist(t *testing.T) {
+	// Keine Verwaltungsrouten: weder mit Claude- noch OpenCode-Secret.
+	ts, _, c := newTestServer(t, testConfig(), nil)
 	ctx := context.Background()
-	c.Do(ctx, http.MethodPost, "/webhook/opencode", map[string]any{"kind": "event", "text": "a"})
-	code, raw, err := c.Do(ctx, http.MethodGet, "/queue?direction=to_orb&status=pending", nil)
-	if err != nil || code != 200 || !strings.Contains(string(raw), `"text":"a"`) {
-		t.Fatalf("queue list: code=%d err=%v raw=%s", code, err, raw)
-	}
-	code, raw, err = c.Do(ctx, http.MethodGet, "/metrics", nil)
-	if err != nil || code != 200 || !strings.Contains(string(raw), "enqueued") {
-		t.Fatalf("metrics: code=%d err=%v raw=%s", code, err, raw)
-	}
-	code, _, _ = c.Do(ctx, http.MethodGet, "/queue?direction=quatsch", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("ungueltige direction: HTTP %d", code)
+	for _, client := range []*Client{c, ocClient(ts)} {
+		for _, path := range []string{"/queue", "/queue?direction=to_orb", "/metrics"} {
+			code, _, err := client.Do(ctx, http.MethodGet, path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code != http.StatusNotFound {
+				t.Fatalf("%s: HTTP %d, erwartet 404", path, code)
+			}
+		}
 	}
 }
 
@@ -192,7 +194,7 @@ func TestWorkerDeadLettersAfterMaxAttempts(t *testing.T) {
 	dead.Close()
 	cfg := testConfig()
 	cfg.MaxAttempts = 2
-	client := NewOpenCodeClient(deadURL, "opencode", "")
+	client := NewOpenCodeClient(deadURL, "opencode", "test-passwort")
 	client.MaxRetries = 0
 	client.BackoffBase = time.Millisecond
 	_, q, c := newTestServer(t, cfg, client)
@@ -208,7 +210,8 @@ func TestWorkerDeadLettersAfterMaxAttempts(t *testing.T) {
 func TestRateLimit(t *testing.T) {
 	cfg := testConfig()
 	cfg.RatePerMinute = 3
-	_, _, c := newTestServer(t, cfg, nil)
+	ts, _, _ := newTestServer(t, cfg, nil)
+	c := ocClient(ts)
 	var last int
 	for i := 0; i < 6; i++ {
 		code, _, err := c.Do(context.Background(), http.MethodPost, "/webhook/opencode", map[string]any{"kind": "event", "text": "x"})
@@ -226,7 +229,7 @@ func TestSyncWaitDelivery(t *testing.T) {
 	oc, _ := mockOpenCode(t)
 	cfg := testConfig()
 	cfg.OpenCodeWait = true
-	client := NewOpenCodeClient(oc.URL, "opencode", "")
+	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	_, _, c := newTestServer(t, cfg, client)
 	code, raw, err := c.Do(context.Background(), http.MethodPost, "/webhook/orb", map[string]any{"kind": "prompt", "prompt": "hi"})
 	if err != nil || code != http.StatusAccepted || !strings.Contains(string(raw), `"delivered":true`) {

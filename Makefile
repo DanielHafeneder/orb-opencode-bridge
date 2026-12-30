@@ -1,6 +1,6 @@
 GO ?= go
 
-.PHONY: build test test-race vet fmt run
+.PHONY: build test test-race vet fmt run docker-test
 build:
 	$(GO) build -trimpath -o bridge .
 test:
@@ -13,3 +13,6 @@ fmt:
 	$(GO) fmt ./...
 run: build
 	./bridge serve
+
+docker-test:
+	sh ./scripts/docker-integration-test.sh
