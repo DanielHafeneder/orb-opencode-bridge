@@ -3,9 +3,11 @@ package bridge
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -158,5 +160,36 @@ func TestBearerNotInLogs(t *testing.T) {
 	bearerReq(t, ts, "POST", "/webhook/orb", "Bearer falsch-"+testMuseBearerToken, `{"kind":"prompt","prompt":"geheim-marker"}`, nil)
 	if strings.Contains(buf.String(), testMuseBearerToken) || strings.Contains(buf.String(), "geheim-marker") {
 		t.Fatalf("Token/Prompt im Log: %s", buf.String())
+	}
+}
+
+// Persistenter Nonce-Store-Fehler: Bearer-Request wird fail-closed
+// abgelehnt (401), nichts wird gequeued, auch nachfolgende Requests
+// bleiben abgelehnt (kein Weiterbetrieb ohne Replay-Schutz).
+func TestBearerNonceStoreFailureFailClosed(t *testing.T) {
+	cfg := testConfig()
+	q, err := NewQueue(":memory:", cfg.MaxQueueItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewNonceStore(filepath.Join(t.TempDir(), "nonces.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := store.file
+	store.file = &faultyFile{inner: real, syncErr: errInjected}
+	srv := NewServerWithNonceStore(cfg, q, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), store)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	auth := "Bearer " + testMuseBearerToken
+	body := `{"kind":"prompt","prompt":"darf-nicht-ankommen"}`
+	code, _ := bearerReq(t, ts, "POST", "/webhook/orb", auth, body, nil)
+	mustCode(t, code, 401, "bearer bei Nonce-Store-Fehler")
+	// Dauerhaft fail-closed, auch wenn das Handle wieder gut waere.
+	store.file = real
+	code, _ = bearerReq(t, ts, "POST", "/webhook/orb", auth, body, nil)
+	mustCode(t, code, 401, "bearer nach Nonce-Store-Fehler")
+	if n := len(q.List(DirToOpenCode, StatusPending, 10)); n != 0 {
+		t.Fatalf("%d Nachrichten trotz Nonce-Store-Fehler gequeued", n)
 	}
 }
