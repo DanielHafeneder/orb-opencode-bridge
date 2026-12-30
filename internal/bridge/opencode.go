@@ -28,7 +28,7 @@ type OpenCodeClient struct {
 	Base     string
 	Username string
 	Password string
-	// Prompt-Metadata; leer = Standardwerte aus config.go.
+	// Session-Defaults; leer = Standardwerte aus config.go.
 	Agent      string
 	ProviderID string
 	ModelID    string
@@ -264,10 +264,31 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 			// gar nicht senden als blind eine Session erzeugen.
 			return nil, fmt.Errorf("%w: Idempotenz-Schluessel fuer Session-Erstellung fehlt", errNotSent)
 		}
+		agent, providerID, modelID := c.Agent, c.ProviderID, c.ModelID
+		if agent == "" {
+			agent = DefaultOpenCodeAgent
+		}
+		if providerID == "" {
+			providerID = DefaultOpenCodeProviderID
+		}
+		if modelID == "" {
+			modelID = DefaultOpenCodeModelID
+		}
+		if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
+			return nil, fmt.Errorf("%w: %v", errNotSent, err)
+		}
 		wantID := sessionIDForQueue(idempotencyKey)
+		// OpenCode V2 waehlt Agent und Modell beim Erstellen der Session.
+		// Prompt.metadata ist nur Anwendungsmetadatum und wird vom Modell
+		// nicht gesehen bzw. nicht zur Modell-/Agent-Auswahl verwendet.
 		raw, err := c.do(ctx, http.MethodPost, "/api/session", map[string]any{
 			"id":       wantID,
 			"location": map[string]any{"directory": OpenCodeWorkspace},
+			"agent":    agent,
+			"model": map[string]any{
+				"providerID": providerID,
+				"id":         modelID,
+			},
 		})
 		if err != nil {
 			// Session koennte serverseitig angelegt sein: unklarer
@@ -289,30 +310,6 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 	}
 	msgID := ""
 	body := map[string]any{"text": text}
-	if newSession {
-		agent, providerID, modelID := c.Agent, c.ProviderID, c.ModelID
-		if agent == "" {
-			agent = DefaultOpenCodeAgent
-		}
-		if providerID == "" {
-			providerID = DefaultOpenCodeProviderID
-		}
-		if modelID == "" {
-			modelID = DefaultOpenCodeModelID
-		}
-		if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
-			return nil, fmt.Errorf("%w: %v", errNotSent, err)
-		}
-		// Metadata exakt wie die funktionierende OpenCode-Weboberflaeche:
-		// agent + model{providerID, modelID} im metadata-Objekt des
-		// Prompt-Bodys. Werte kommen aus der Konfiguration, nie aus dem
-		// Webhook-Payload (kein Einschmuggeln durch Aufrufer). Nur bei
-		// neuer Session, siehe newSession oben.
-		body["metadata"] = map[string]any{
-			"agent": agent,
-			"model": map[string]any{"providerID": providerID, "modelID": modelID},
-		}
-	}
 	if idempotencyKey != "" {
 		msgID = promptMessageID(idempotencyKey)
 		body["id"] = msgID
