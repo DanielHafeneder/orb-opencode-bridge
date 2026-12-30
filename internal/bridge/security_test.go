@@ -6,7 +6,9 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -259,5 +261,82 @@ func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	c.Host = "0.0.0.0"
 	if err := c.Validate(); err == nil {
 		t.Fatal("0.0.0.0-Bind akzeptiert")
+	}
+}
+
+// Zwei aufeinanderfolgende JSON-Objekte im selben Request werden
+// abgelehnt (zweiter Decode muss io.EOF liefern, nicht dec.More()).
+func TestTwoJSONObjectsRejected(t *testing.T) {
+	ts, q, claude := newTestServer(t, testConfig(), nil)
+	_ = claude
+	for i, body := range []string{
+		`{"kind":"prompt","prompt":"eins"}{"kind":"prompt","prompt":"zwei"}`,
+		`{"kind":"prompt","prompt":"eins"} {"x":1}`,
+		`{"kind":"prompt","prompt":"eins"} trailing`,
+		`{"kind":"prompt","prompt":"eins"}123`,
+	} {
+		now := time.Now().Unix()
+		nonce := "nonce-double-json-" + strconv.Itoa(i) + "-abcdefghij"
+		sig := SignRequest(testSecret, "POST", "/webhook/orb", now, nonce, []byte(body))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/webhook/orb", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderTimestamp, strconv.FormatInt(now, 10))
+		req.Header.Set(HeaderNonce, nonce)
+		req.Header.Set(HeaderSignature, sig)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		mustCode(t, resp.StatusCode, http.StatusBadRequest, "zwei JSON-Objekte: "+body)
+	}
+	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 0 {
+		t.Fatalf("abgelehnte Doppel-JSON trotzdem gequeued: %+v", got)
+	}
+	// Direkt auf decodeStrict-Ebene, inkl. gueltigem Einzelobjekt.
+	var p payload
+	if err := decodeStrict([]byte(`{"kind":"prompt","prompt":"x"}`), &p); err != nil {
+		t.Fatalf("gueltiges Einzelobjekt abgelehnt: %v", err)
+	}
+	if err := decodeStrict([]byte(`{"kind":"prompt"}{"kind":"prompt"}`), &p); err == nil {
+		t.Fatal("decodeStrict akzeptiert zwei Objekte")
+	}
+}
+
+// Logs enthalten weder Prompts, Antworten/Texte noch Secrets.
+func TestLogsContainNoPromptsAnswersOrSecrets(t *testing.T) {
+	cfg := testConfig()
+	q, err := NewQueue(":memory:", cfg.MaxQueueItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	srv := NewServer(cfg, q, nil, slog.New(slog.NewTextHandler(&buf, nil)))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	claude := NewClient(ts.URL, testSecret)
+	oc := ocClient(ts)
+	ctx := context.Background()
+	const promptMark = "PROMPT-MARKER-GEHEIM-12345"
+	const answerMark = "ANTWORT-MARKER-GEHEIM-67890"
+	if code, _, _ := claude.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": promptMark}); code != http.StatusAccepted {
+		t.Fatalf("Aufgabe: HTTP %d", code)
+	}
+	if code, _, _ := oc.Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": answerMark}); code != http.StatusAccepted {
+		t.Fatalf("Ergebnis: HTTP %d", code)
+	}
+	// Auch Fehlerpfade loggen: falsche Rolle + falsches Secret.
+	claude.Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": answerMark})
+	bad := NewClient(ts.URL, "falsches-secret-mit-32-zeichen-laenge!")
+	bad.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": promptMark})
+	logs := buf.String()
+	for _, forbidden := range []string{promptMark, answerMark, testSecret, testOpenCodeSecret} {
+		if strings.Contains(logs, forbidden) {
+			t.Fatalf("Log enthaelt verbotenen Inhalt %q:\n%s", forbidden, logs)
+		}
 	}
 }

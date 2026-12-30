@@ -10,7 +10,10 @@ Debian-Server – ohne Telegram, ohne Shell-Zugriff für Muse. Beide Richtungen:
   Ergebnis/Ereignis, Muse holt es per Claim ab und bestätigt per Ack/Nack.
 
 Nur Standardbibliothek, ein statisches Binary, keine Abhängigkeiten,
-kein `exec.Command`, keine Shell, kein Host-Dateisystemzugriff über HTTP.
+kein `exec.Command`, keine Shell und kein beliebiger
+Host-Dateisystemzugriff über die HTTP-API. Die Bridge selbst benötigt
+selbstverständlich Dateizugriff auf ihr dediziertes Queue-Volume
+(`/data`, nur dort, siehe unten).
 
 ## Rollenbasierte Berechtigungen
 
@@ -59,7 +62,16 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Text-Part, `GET /global/health`), keine Redirects auf fremde Hosts,
   Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
 - **Logging/Fehler:** keine Secrets, keine Prompts, keine OpenCode-
-  Antwort-Bodies in Logs oder Fehlermeldungen; generische Fehlertexte.
+  Antwort-Bodies in Logs oder Fehlermeldungen; generische Fehlertexte
+  (durch Test mit Markern für Prompt/Antwort/Secrets abgesichert).
+- **Queue-Volume:** Kein beliebiger Host-Dateisystemzugriff über die
+  HTTP-API – keine Route liest/schreibt Host-Pfade. Die Bridge selbst
+  braucht aber Dateizugriff auf ihr dediziertes Queue-Volume `/data`
+  (Queue-Datei `0600`). Das Image enthält `/data` mit `0700` und
+  Eigentümer `65534:65534`; ein frisches benanntes Docker-Volume
+  übernimmt Eigentum/Rechte beim ersten Start, sodass der Non-Root-
+  Prozess (UID 65534) die Queue anlegen kann – ohne root und ohne
+  offene Rechte.
 - **Netzwerk:** Bridge lauscht erzwungen nur auf Loopback `127.0.0.1:8787`
   (anderer Host/Port = Startverweigerung). Container: `scratch`-Image ohne
   Shell, Non-Root (65534), read-only Root-FS, alle Capabilities entfernt,
@@ -165,7 +177,15 @@ jeweiligen Rolle. Antworten sind JSON.
 go test ./... -count=1
 go test ./... -race
 go vet ./...
+make docker-test   # echter Docker-Test mit frischem Volume
 ```
+
+Der Docker-Integrationstest (`scripts/docker-integration-test.sh`)
+baut das Image, startet die Bridge mit komplett frischem benanntem
+Volume (UID 65534, read-only, `cap_drop: ALL`), sendet signiert ein
+Ergebnis, startet den Container neu und liest die Nachricht per Claim
+wieder aus – Queue-Datei erstellen, beschreiben und nach Neustart
+lesen, ohne root und ohne offene Dateirechte.
 
 Abgedeckt u. a.: Rollen-Happy-Paths, Muse kann `to_opencode` nicht
 claimen/ack/nacken und keine OpenCode-Ereignisse fälschen, OpenCode kann
@@ -173,7 +193,9 @@ keine Aufgaben einreichen und nichts claimen, falsche Secrets, alte
 Timestamps, Replay/Cross-Route/Legacy-Signaturen, ungültige Richtungen/
 Parameter/Felder, Config-Zwang (getrennte Secrets, Loopback 8787/4096),
 Queue-Persistenz/Replay, Claim-Lease, Dead-Letter, Idempotenz,
-Worker-Zustellung + Ergebnis-Feedback, Rate-/Body-Limits, Fuzz-Seeds.
+Worker-Zustellung + Ergebnis-Feedback, Rate-/Body-Limits, Fuzz-Seeds,
+Doppel-JSON-Ablehnung (zweiter Decode muss `io.EOF` liefern),
+Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 
 ## Konfiguration (Env)
 

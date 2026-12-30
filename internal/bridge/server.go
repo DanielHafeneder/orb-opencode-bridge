@@ -184,7 +184,11 @@ func decodeStrict(body []byte, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return errors.New("Body ist kein gueltiges JSON-Objekt mit erlaubten Feldern")
 	}
-	if dec.More() {
+	// Zweiter Decode muss io.EOF liefern: dec.More() ist ausserhalb von
+	// Array/Objekt nicht zuverlaessig, so werden zwei aufeinanderfolgende
+	// JSON-Objekte (oder sonstige Trailing-Daten) sicher abgelehnt.
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return errors.New("nur ein JSON-Objekt erlaubt")
 	}
 	return nil

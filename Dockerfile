@@ -5,8 +5,14 @@ COPY go.mod ./
 COPY main.go ./
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bridge .
+# Queue-Verzeichnis mit restriktiven Rechten vorbereiten. Ein frisches
+# benanntes Docker-Volume uebernimmt beim ersten Start Eigentum/Rechte
+# dieses Image-Verzeichnisses, sodass UID 65534 die Queue-Datei anlegen
+# kann - ohne root und ohne offene Rechte (0700, nur Eigentuemer).
+RUN mkdir -p /data && chown 65534:65534 /data && chmod 0700 /data
 
 FROM scratch
+COPY --from=build --chown=65534:65534 /data /data
 # CA-Zertifikate fuer https-OpenCode-URLs (falls je noetig)
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /bridge /bridge
