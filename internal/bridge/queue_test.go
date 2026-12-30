@@ -107,6 +107,9 @@ func TestQueuePersistenceReplay(t *testing.T) {
 	if _, err := q.Claim(DirToOrb, time.Hour); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.MarkSending(b.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := q.MarkDelivered(b.ID, "session-42"); err != nil {
 		t.Fatal(err)
 	}

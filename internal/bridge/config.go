@@ -23,7 +23,7 @@ type Config struct {
 	OpenCodeUser   string
 	OpenCodePass   string
 	MaxBodyBytes   int64
-	MaxQueueItems  int // aktive (pending+claimed) Items
+	MaxQueueItems  int // aktive (pending+claimed+sending) Items
 	// Ressourcenbegrenzung der Queue (Review e05b94b): Gesamtzahl
 	// gespeicherter Items inkl. done/delivered/dead, maximale
 	// Log-Dateigroesse und Aufbewahrung fuer Dead-Letter bzw.

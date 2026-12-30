@@ -40,7 +40,6 @@ type Server struct {
 	limiter   *rateLimiter
 
 	deliverMu  sync.Mutex
-	unknownIDs map[string]bool // Prozess-Guard gegen Doppelzustellung
 	requests   atomic.Int64
 	rejected   atomic.Int64
 	enqueued   atomic.Int64
@@ -66,10 +65,9 @@ func NewServerWithNonceStore(cfg *Config, q *Queue, client *OpenCodeClient, log 
 			RoleClaude:   NewVerifierWithStore(RoleClaude, cfg.ClaudeSecret, cfg.ReplayWindow, store),
 			RoleOpenCode: NewVerifierWithStore(RoleOpenCode, cfg.OpenCodeSecret, cfg.ReplayWindow, store),
 		},
-		client:     client,
-		unknownIDs: make(map[string]bool),
-		log:        log,
-		limiter:    newRateLimiter(cfg.RatePerMinute),
+		client:  client,
+		log:     log,
+		limiter: newRateLimiter(cfg.RatePerMinute),
 	}
 }
 
@@ -425,39 +423,66 @@ func (s *Server) handleQueueNack(w http.ResponseWriter, r *http.Request, body []
 }
 
 // deliver stellt eine to_opencode-Nachricht an OpenCode zu.
+//
+// Crash-sichere Reihenfolge gegen Doppel-Ausfuehrung: Zuerst wird
+// sending persistent geschrieben und fsync-gesichert (MarkSending),
+// erst danach erfolgt der nicht-idempotente Prompt-POST. Erfolg wird
+// delivered, unklares Ergebnis unknown. Kann delivered/unknown wegen
+// eines Persistenzfehlers nicht gespeichert werden, bleibt sending im
+// Log; die Recovery in NewQueue macht daraus beim Neustart dauerhaft
+// unknown. Der Schutz haengt damit nicht an RAM-Zustand.
 func (s *Server) deliver(ctx context.Context, item *Item) error {
 	s.deliverMu.Lock()
 	defer s.deliverMu.Unlock()
-	if s.unknownIDs[item.ID] {
-		return ErrDeliveryUnknown
+	cur, err := s.queue.Get(item.ID)
+	if err != nil {
+		return err
 	}
-	if cur, err := s.queue.Get(item.ID); err == nil && (cur.Status == StatusUnknown || cur.Status == StatusDelivered || cur.Status == StatusDone) {
-		if cur.Status == StatusUnknown {
-			return ErrDeliveryUnknown
-		}
+	switch cur.Status {
+	case StatusUnknown, StatusSending:
+		// sending aus einem frueheren Versuch/Prozess: Ergebnis kann
+		// nicht mehr sicher festgestellt werden, nie erneut senden.
+		return ErrDeliveryUnknown
+	case StatusDelivered, StatusDone:
 		return nil
+	case StatusDead:
+		return ErrAlreadyDone
 	}
 	if s.client == nil {
 		return errors.New("kein OpenCode konfiguriert (OPENCODE_URL leer)")
 	}
 	var p payload
 	if err := json.Unmarshal(item.Payload, &p); err != nil {
+		// Giftige Nachricht eindeutig nicht gesendet: Versuch zaehlen
+		// bzw. dead-lettern, statt sie ewig zu claimen.
+		_, _ = s.queue.Nack(item.ID, "Payload ungueltig", s.cfg.MaxAttempts)
+		return err
+	}
+	if err := s.queue.MarkSending(item.ID); err != nil {
+		// Kein fsync-gesichertes sending -> keinesfalls POSTen.
 		return err
 	}
 	res, err := s.client.Prompt(ctx, p.Prompt, p.SessionID)
 	if err != nil {
 		if IsDeliveryUnknown(err) {
-			s.unknownIDs[item.ID] = true
 			if merr := s.queue.MarkUnknown(item.ID, "Zustellergebnis unbekannt, manuelle Klaerung"); merr != nil {
-				s.log.Error("Unknown-Status konnte nicht persistiert werden, Prozess-Guard aktiv", "id", item.ID, "err", merr.Error())
+				s.log.Error("Unknown-Status konnte nicht persistiert werden, sending bleibt Recovery-Schutz", "id", item.ID, "err", merr.Error())
 			}
+			return err
+		}
+		// Eindeutig nicht verarbeitet (Dial-Fehler/4xx): aus sending
+		// zurueck in pending bzw. dead-letter. Schlaegt auch das
+		// Persistieren fehl, bleibt sending stehen und die Recovery
+		// macht unknown statt erneut zu senden.
+		if _, nerr := s.queue.Nack(item.ID, "Zustellung fehlgeschlagen", s.cfg.MaxAttempts); nerr != nil {
+			s.log.Error("Nack nach eindeutigem Zustellfehler konnte nicht persistiert werden, sending bleibt Recovery-Schutz", "id", item.ID, "err", nerr.Error())
+			return &DeliveryUnknownError{Cause: nerr}
 		}
 		return err
 	}
 	if err := s.queue.MarkDelivered(item.ID, res.SessionID); err != nil {
-		// Prompt wurde ausgefuehrt, Persistenz fehlgeschlagen:
-		// unbekannt behandeln, nie erneut zustellen (Prozess-Guard).
-		s.unknownIDs[item.ID] = true
+		// Prompt wurde ausgefuehrt, delivered nicht persistiert:
+		// sending bleibt im Log, Recovery macht unknown, kein Retry.
 		return &DeliveryUnknownError{Cause: err}
 	}
 	s.delivered.Add(1)
@@ -514,8 +539,10 @@ func (s *Server) workerTick(ctx context.Context) {
 				return
 			}
 			s.log.Warn("Zustellung fehlgeschlagen", "id", item.ID, "attempts", item.Attempts+1, "err", err.Error())
-			dead, _ := s.queue.Nack(item.ID, "Zustellung fehlgeschlagen", s.cfg.MaxAttempts)
-			if dead {
+			// deliver() hat den Zustandswechsel bereits persistiert
+			// (pending/dead bei eindeutig, unknown/sending bei unklar);
+			// hier kein zweites Nack, sonst doppelte Versuchszahl.
+			if cur, gerr := s.queue.Get(item.ID); gerr == nil && cur.Status == StatusDead {
 				s.deadLetter.Add(1)
 				s.log.Error("Nachricht dead-lettered", "id", item.ID)
 			}

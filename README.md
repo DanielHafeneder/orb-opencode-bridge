@@ -142,10 +142,18 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
   Ergebnis (Timeout/Verbindungsabbruch nach Senden, 408/5xx, verlorene
   oder kaputte Antwort) heißt: Prompt wurde evtl. bereits ausgeführt,
   Status `unknown`, **kein** automatischer Retry durch Client oder
-  Worker, manuelle Klärung nötig. Claim mit Lease, Ack/Nack,
+  Worker, manuelle Klärung nötig. Vor jedem Prompt-POST wird der
+  Zustand `sending` persistent geschrieben und fsync-gesichert; erst
+  danach darf gesendet werden, Erfolg wird `delivered`, unklares
+  Ergebnis `unknown`. Kann `delivered`/`unknown` wegen eines
+  Persistenzfehlers nicht gespeichert werden oder stürzt die Bridge
+  in `sending` ab, macht die Recovery beim Neustart daraus dauerhaft
+  `unknown` – auch nach Lease-Ablauf wird nie erneut zugestellt, ganz
+  ohne RAM-Guard. Schlägt schon das Persistieren von `sending` fehl,
+  erfolgt kein POST. Claim mit Lease, Ack/Nack,
   Dead-Letter nach `BRIDGE_MAX_ATTEMPTS` eindeutigen Fehlversuchen.
 - **Ressourcenbegrenzung:** `BRIDGE_MAX_QUEUE_ITEMS` zählt aktive
-  (pending+claimed) Items, `BRIDGE_MAX_STORED_QUEUE_ITEMS` (Standard
+  (pending+claimed+sending) Items, `BRIDGE_MAX_STORED_QUEUE_ITEMS` (Standard
   20000) alle gespeicherten inkl. done/delivered/dead, und
   `BRIDGE_MAX_QUEUE_LOG_BYTES` (Standard 64 MiB) die Log-Dateigröße.
   An einer Grenze wird erst kompaktiert; entfernt werden dabei nur

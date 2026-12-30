@@ -9,20 +9,25 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type faultyFile struct {
-	inner    logFile
-	writeErr error
-	partial  bool
-	syncErr  error
-	closeErr error
+	inner        logFile
+	failContains string // nur Writes mit diesem Inhalt fehlschlagen lassen
+	writeErr     error
+	partial      bool
+	syncErr      error
+	closeErr     error
 }
 
 func (f *faultyFile) Write(p []byte) (int, error) {
+	if f.failContains != "" && strings.Contains(string(p), f.failContains) {
+		return 0, errInjected
+	}
 	if f.partial {
 		n := len(p) / 2
 		if f.inner != nil {
@@ -297,5 +302,204 @@ func TestWorkerUnknownNoRedelivery(t *testing.T) {
 	}
 	if got := q.List(DirToOpenCode, StatusUnknown, 10); len(got) != 1 {
 		t.Fatalf("erwartet 1 unknown, Queue: %+v", q.List("", "", 10))
+	}
+}
+
+// --- sending-Recovery (Review 9615b7e): kein Prompt doppelt nach Neustart ---
+
+func sendingTestServer(t *testing.T, q *Queue, ocURL string) *Server {
+	t.Helper()
+	client := NewOpenCodeClient(ocURL, "opencode", "test-passwort")
+	client.BackoffBase = time.Millisecond
+	return NewServer(testConfig(), q, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func countingOpenCode(t *testing.T, loseResponse bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"id":"sess-1"}`)) })
+	mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if loseResponse {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
+		w.Write([]byte(`{"parts":[{"type":"text","text":"fertig"}]}`))
+	})
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts, &calls
+}
+
+// Absturz nach persistiertem sending, aber vor dem POST: Recovery macht
+// dauerhaft unknown, Lease-Ablauf stellt nie erneut zu, kein POST.
+func TestSendingCrashBeforePostRecoveryUnknownNoDelivery(t *testing.T) {
+	oc, calls := countingOpenCode(t, false)
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, _, err := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"kind":"prompt","prompt":"einmalig"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := q.Claim(DirToOpenCode, time.Millisecond)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim: %v %+v", err, claimed)
+	}
+	if err := q.MarkSending(it.ID); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()                        // Absturz vor POST
+	time.Sleep(5 * time.Millisecond) // Lease laengst abgelaufen
+
+	for restart := 0; restart < 2; restart++ {
+		q2, err := NewQueue(path, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := q2.Get(it.ID)
+		if err != nil || got.Status != StatusUnknown {
+			t.Fatalf("Neustart %d: status=%v err=%v, erwartet unknown", restart, got, err)
+		}
+		if c, err := q2.Claim(DirToOpenCode, time.Minute); err != nil || c != nil {
+			t.Fatalf("Neustart %d: unknown erneut geclaimed: %v %+v", restart, err, c)
+		}
+		sendingTestServer(t, q2, oc.URL).workerTick(context.Background())
+		q2.Close()
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("Prompt %d-mal ausgefuehrt, erwartet 0 (Absturz vor POST)", calls.Load())
+	}
+}
+
+// Absturz nach erfolgreicher Verarbeitung, delivered nicht persistierbar:
+// sending bleibt im Log, Neustart -> unknown, kein zweiter POST.
+func TestSendingCrashAfterProcessingBeforeDeliveredNoDouble(t *testing.T) {
+	oc, calls := countingOpenCode(t, false)
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, _, _ := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"kind":"prompt","prompt":"einmalig"}`), "")
+	real := q.file
+	q.file = &faultyFile{inner: real, failContains: `"type":"delivered"`}
+	srv := sendingTestServer(t, q, oc.URL)
+	if err := srv.deliver(context.Background(), it); !IsDeliveryUnknown(err) {
+		t.Fatalf("deliver: %v, erwartet DeliveryUnknown", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Prompt %d-mal ausgefuehrt, erwartet 1", calls.Load())
+	}
+	if got, _ := q.Get(it.ID); got.Status != StatusSending {
+		t.Fatalf("Status im Prozess %q, erwartet sending (delivered nicht persistiert)", got.Status)
+	}
+	real.Close() // Absturz, RAM-Guard (falls vorhanden) waere weg
+	time.Sleep(5 * time.Millisecond)
+
+	q2, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q2.Close()
+	if got, _ := q2.Get(it.ID); got.Status != StatusUnknown {
+		t.Fatalf("nach Neustart %q, erwartet unknown", got.Status)
+	}
+	sendingTestServer(t, q2, oc.URL).workerTick(context.Background())
+	if calls.Load() != 1 {
+		t.Fatalf("Prompt nach Neustart erneut ausgefuehrt: %d-mal", calls.Load())
+	}
+}
+
+// Fehler beim Persistieren von unknown (Response verloren): sending
+// schuetzt ueber Neustart, kein zweiter POST trotz abgelaufener Lease.
+func TestSendingUnknownPersistFailureRecoveryNoDouble(t *testing.T) {
+	oc, calls := countingOpenCode(t, true)
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, _, _ := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"kind":"prompt","prompt":"einmalig"}`), "")
+	if _, err := q.Claim(DirToOpenCode, time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	real := q.file
+	q.file = &faultyFile{inner: real, failContains: `"type":"unknown"`}
+	srv := sendingTestServer(t, q, oc.URL)
+	if err := srv.deliver(context.Background(), it); !IsDeliveryUnknown(err) {
+		t.Fatalf("deliver: %v, erwartet DeliveryUnknown", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Prompt %d-mal ausgefuehrt, erwartet 1", calls.Load())
+	}
+	if got, _ := q.Get(it.ID); got.Status != StatusSending {
+		t.Fatalf("Status im Prozess %q, erwartet sending (unknown nicht persistiert)", got.Status)
+	}
+	real.Close()
+	time.Sleep(5 * time.Millisecond) // Lease abgelaufen
+
+	q2, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q2.Close()
+	if got, _ := q2.Get(it.ID); got.Status != StatusUnknown {
+		t.Fatalf("nach Neustart %q, erwartet unknown", got.Status)
+	}
+	sendingTestServer(t, q2, oc.URL).workerTick(context.Background())
+	if calls.Load() != 1 {
+		t.Fatalf("Prompt nach Neustart erneut ausgefuehrt: %d-mal", calls.Load())
+	}
+}
+
+// sending nicht persistierbar (Write- oder fsync-Fehler): kein POST.
+func TestSendingPersistFailureNoPost(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		f          *faultyFile
+		afterStart string
+	}{
+		// Write fehlgeschlagen: kein sending im Log, Item bleibt pending.
+		{"write", &faultyFile{failContains: `"type":"sending"`}, StatusPending},
+		// fsync fehlgeschlagen, Bytes aber im Log: Recovery sieht
+		// sending und macht sicherheitshalber unknown (kein POST war
+		// erfolgt, manuelle Klaerung statt Doppel-Ausfuehrung).
+		{"sync", &faultyFile{syncErr: errInjected}, StatusUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oc, calls := countingOpenCode(t, false)
+			path := filepath.Join(t.TempDir(), "q.jsonl")
+			q, err := NewQueue(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			it, _, _ := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"kind":"prompt","prompt":"einmalig"}`), "")
+			real := q.file
+			tc.f.inner = real
+			q.file = tc.f
+			srv := sendingTestServer(t, q, oc.URL)
+			if err := srv.deliver(context.Background(), it); err == nil {
+				t.Fatal("deliver ohne persistiertes sending erfolgreich")
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("POST trotz fehlgeschlagenem sending: %d-mal", calls.Load())
+			}
+			real.Close()
+			// Neustart: kein sending im Log, Item nicht unknown/delivered.
+			q2, err := NewQueue(path, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer q2.Close()
+			got, _ := q2.Get(it.ID)
+			if got.Status != tc.afterStart {
+				t.Fatalf("Status nach Neustart %q, erwartet %q", got.Status, tc.afterStart)
+			}
+		})
 	}
 }

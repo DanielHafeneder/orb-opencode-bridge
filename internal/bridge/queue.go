@@ -26,6 +26,7 @@ const (
 const (
 	StatusPending   = "pending"
 	StatusClaimed   = "claimed"
+	StatusSending   = "sending" // Prompt-POST steht bevor/laeuft; Recovery -> unknown
 	StatusDone      = "done"
 	StatusDelivered = "delivered" // an OpenCode zugestellt
 	StatusDead      = "dead"      // zu viele Fehlversuche
@@ -54,7 +55,7 @@ const (
 )
 
 // QueueOptions begrenzt die Queue-Ressourcen. MaxActiveItems zaehlt nur
-// pending+claimed, MaxStoredItems dagegen ALLE gespeicherten Items
+// pending+claimed+sending+sending, MaxStoredItems dagegen ALLE gespeicherten Items
 // (inkl. done/delivered/dead), MaxLogBytes die Log-Dateigroesse.
 // Done-/DeadLetterRetention steuern, ab wann erledigte bzw. dead
 // Eintraege bei der Kompaktierung entfernt werden duerfen; pending/
@@ -106,7 +107,7 @@ type Item struct {
 // durch Replay wiederhergestellt; so geht bei einem Absturz nichts verloren,
 // was bestaetigt wurde (fsync vor Antwort).
 type event struct {
-	Type string    `json:"type"` // add|claim|ack|nack|delivered|dead
+	Type string    `json:"type"` // add|claim|sending|ack|nack|delivered|unknown|dead
 	At   time.Time `json:"at"`
 	Item *Item     `json:"item,omitempty"`
 	ID   string    `json:"id,omitempty"`
@@ -188,6 +189,25 @@ func NewQueueWithOptions(path string, opts QueueOptions) (*Queue, error) {
 	q.file = f
 	if st, err := os.Stat(path); err == nil {
 		q.logBytes = st.Size()
+	}
+	// Recovery: Ein persistiertes sending bedeutet, der nicht-
+	// idempotente Prompt-POST kann bereits ausgefuehrt worden sein
+	// (oder kurz bevorstehen). Nach einem Neustart ist das Ergebnis
+	// daher unbekannt. Dauerhaft als unknown persistieren (fsync),
+	// niemals nach Lease-Ablauf erneut zustellen. Schlaegt das
+	// Persistieren fehl, startet die Bridge fail-closed gar nicht.
+	var sending []string
+	for id, it := range q.items {
+		if it.Status == StatusSending {
+			sending = append(sending, id)
+		}
+	}
+	sort.Strings(sending)
+	for _, id := range sending {
+		if err := q.MarkUnknown(id, "Recovery: Zustellung war beim Neustart in sending, Ergebnis unbekannt, manuelle Klaerung"); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("Queue-Recovery sending->unknown: %w", err)
+		}
 	}
 	return q, nil
 }
@@ -337,7 +357,7 @@ func validateEvent(ev event) error {
 		if ev.Item.Direction != DirToOpenCode && ev.Item.Direction != DirToOrb {
 			return errors.New("add-Event mit ungueltiger Richtung")
 		}
-	case "claim", "ack", "nack", "delivered", "dead", "unknown":
+	case "claim", "sending", "ack", "nack", "delivered", "dead", "unknown":
 		if ev.ID == "" {
 			return fmt.Errorf("%s-Event ohne ID", ev.Type)
 		}
@@ -361,6 +381,12 @@ func (q *Queue) apply(ev event) {
 		if it := q.items[ev.ID]; it != nil {
 			it.Status = StatusClaimed
 			it.ClaimedUntil = ev.ClaimedUntil
+			it.UpdatedAt = ev.At
+		}
+	case "sending":
+		if it := q.items[ev.ID]; it != nil {
+			it.Status = StatusSending
+			it.ClaimedUntil = nil
 			it.UpdatedAt = ev.At
 		}
 	case "ack":
@@ -497,7 +523,7 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 			return &cp, true, nil
 		}
 	}
-	// Grenzen pruefen: aktiv (pending+claimed), gesamt gespeichert
+	// Grenzen pruefen: aktiv (pending+claimed+sending), gesamt gespeichert
 	// (inkl. done/delivered/dead) . Bei Erreichen erst kompaktieren
 	// (nur abgelaufene Eintraege nach Retention fallen raus), dann
 	// erneut pruefen. Bleibt es voll, wird die neue Nachricht mit
@@ -505,7 +531,7 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 	for attempt := 0; ; attempt++ {
 		active := 0
 		for _, it := range q.items {
-			if it.Status == StatusPending || it.Status == StatusClaimed {
+			if it.Status == StatusPending || it.Status == StatusClaimed || it.Status == StatusSending {
 				active++
 			}
 		}
@@ -617,6 +643,9 @@ func (q *Queue) Ack(id string) error {
 	if it.Status == StatusDone || it.Status == StatusDelivered {
 		return nil
 	}
+	if it.Status == StatusSending {
+		return ErrAlreadyDone
+	}
 	return q.appendEvent(event{Type: "ack", At: q.now().UTC(), ID: id})
 }
 
@@ -691,12 +720,39 @@ func (q *Queue) HasDeliveredSession(sessionID string) bool {
 	return false
 }
 
+// MarkSending persistiert (appendEvent fsync't) den Zustand sending.
+// Erst nach erfolgreichem MarkSending darf der nicht-idempotente
+// Prompt-POST an OpenCode erfolgen. Schlaegt das Persistieren fehl,
+// bleibt der bisherige Zustand unveraendert und es darf nicht gesendet
+// werden. Nach Neustart wird sending in NewQueue dauerhaft unknown.
+func (q *Queue) MarkSending(id string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	it := q.items[id]
+	if it == nil {
+		return ErrNotFound
+	}
+	if it.Direction != DirToOpenCode {
+		return ErrForbidden
+	}
+	if it.Status != StatusPending && it.Status != StatusClaimed {
+		return ErrAlreadyDone
+	}
+	return q.appendEvent(event{Type: "sending", At: q.now().UTC(), ID: id})
+}
+
 // MarkDelivered: an OpenCode zugestellt (mit Session-ID fuer Rueckfragen).
+// Nur aus sending, damit delivered nie ohne vorheriges persistiertes
+// sending (und damit ohne Recovery-Schutz) entstehen kann.
 func (q *Queue) MarkDelivered(id, sessionID string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.items[id] == nil {
+	it := q.items[id]
+	if it == nil {
 		return ErrNotFound
+	}
+	if it.Status != StatusSending {
+		return ErrAlreadyDone
 	}
 	return q.appendEvent(event{Type: "delivered", At: q.now().UTC(), ID: id, SessionID: sessionID})
 }
@@ -712,6 +768,9 @@ func (q *Queue) MarkUnknown(id, errText string) error {
 	}
 	if it.Status == StatusUnknown {
 		return nil
+	}
+	if it.Status != StatusSending {
+		return ErrAlreadyDone
 	}
 	return q.appendEvent(event{Type: "unknown", At: q.now().UTC(), ID: id, Attempts: it.Attempts + 1, Err: errText})
 }
@@ -747,7 +806,7 @@ func (q *Queue) Counts() map[string]int {
 //
 // Retention: done/delivered aelter als DoneRetention (Standard 7 Tage)
 // und dead aelter als DeadLetterRetention (Standard 30 Tage) fallen
-// heraus. pending/claimed und nicht abgelaufene Eintraege werden nie
+// heraus. pending/claimed/sending/unknown und nicht abgelaufene Eintraege werden nie
 // entfernt; die Kompaktierung loescht also keine noch relevante
 // Nachricht stillschweigend.
 func (q *Queue) Compact() error {
