@@ -15,4 +15,4 @@ run: build
 	./bridge serve
 
 docker-test:
-	./scripts/docker-integration-test.sh
+	sh ./scripts/docker-integration-test.sh
