@@ -17,12 +17,14 @@ selbstverständlich Dateizugriff auf ihr dediziertes Queue-Volume
 
 ## Rollenbasierte Berechtigungen
 
-Zwei getrennte HMAC-Secrets, serverseitig pro Route geprüft. Die Rolle
-ergibt sich nur daraus, welches Secret die Signatur verifiziert – sie kann
-nicht per Header oder Payload behauptet werden. Eine gültige Signatur der
-falschen Rolle ergibt **403**, eine ungültige **401**.
+Zwei getrennte HMAC-Secrets plus ein dediziertes Muse-Bearer-Token
+(`BRIDGE_MUSE_BEARER_TOKEN`, nur Muse-Rolle, aus dem Secure Vault),
+serverseitig pro Route geprüft. Die Rolle ergibt sich nur aus der
+erfolgreich geprüften Authentifizierung – sie kann nicht per Header oder
+Payload behauptet werden. Gültige Auth der falschen Rolle ergibt **403**,
+ungültige **401**.
 
-| Route | Muse (`BRIDGE_MUSE_HMAC_SECRET`) | OpenCode (`BRIDGE_OPENCODE_HMAC_SECRET`) |
+| Route | Muse (HMAC `BRIDGE_MUSE_HMAC_SECRET` oder Bearer `BRIDGE_MUSE_BEARER_TOKEN`) | OpenCode (`BRIDGE_OPENCODE_HMAC_SECRET`) |
 |---|---|---|
 | `POST /webhook/orb` (Aufgabe an OpenCode) | ✅ | ❌ 403 |
 | `POST /webhook/opencode` (Ergebnis an Muse) | ❌ 403 | ✅ |
@@ -50,6 +52,15 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   damit ein Neustart innerhalb des Fensters keinen Replay erlaubt.
   Schlägt das Schreiben fehl, wird der Request fail-closed abgelehnt.
   Annahme: genau eine Bridge-Instanz pro Volume.
+- **Muse-Bearer-Token:** `Authorization: Bearer <token>` exakt (ein
+  Leerzeichen, Token A-Za-z0-9_- , mind. 43 Zeichen = >=32 Byte Zufall),
+  zusätzlich `X-Timestamp` (Unix-Sekunden, ±5 Min) und einmalige
+  `X-Nonce` (16-128 Zeichen) – Nonce wird wie bei HMAC persistent
+  verbraucht (Replay-Schutz, fail-closed). `X-Signature` ist mit Bearer
+  verboten; ist `Authorization` gesetzt, wird niemals auf HMAC
+  zurückgefallen (kein Downgrade, keine gemischte Auth). Tokenvergleich
+  über SHA-256-Hashes in konstanter Zeit, Token nie in Logs/Fehlern.
+  Gültiges Token auf OpenCode-Route = 403, sonst 401. Nur Muse-Routen.
 - **Secrets:** je Rolle mind. 32 Zeichen, müssen verschieden sein (Start
   verweigert sonst), nur in `.env` auf dem Host (Dateirechte 600), nie im
   Repo. Muse-Secret kennt nur die Muse-Seite, OpenCode-Secret nur die
@@ -174,9 +185,12 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
    ```sh
    OPENCODE_SERVER_PASSWORD='...' opencode serve --hostname 127.0.0.1 --port 4096
    ```
-2. `.env.example` nach `.env` kopieren (`chmod 600 .env`), **zwei**
-   verschiedene Secrets erzeugen (je `openssl rand -hex 32`) und eintragen:
-   `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_OPENCODE_HMAC_SECRET`.
+2. `.env.example` nach `.env` kopieren (`chmod 600 .env`), **drei**
+   verschiedene Secrets erzeugen (HMAC je `openssl rand -hex 32`, Bearer
+   `openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'`) und eintragen:
+   `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_OPENCODE_HMAC_SECRET`,
+   `BRIDGE_MUSE_BEARER_TOKEN` (letzteres zusätzlich in Muses Secure Vault,
+   nie im Chat).
 3. `docker compose up -d --build`
 4. Tailscale Serve wie oben (`--https=443`, Ziel 8787), **kein Funnel**.
 
@@ -203,8 +217,9 @@ Tailscale-Serve-URL `https://<maschine>.<tailnet>.ts.net` (Port 443).
 
 ## HTTP-API
 
-Alle Endpunkte außer `/health` brauchen die drei Signatur-Header der
-jeweiligen Rolle. Antworten sind JSON.
+Alle Endpunkte außer `/health` brauchen Auth der jeweiligen Rolle:
+HMAC (drei Signatur-Header) oder – nur Muse-Routen – Bearer plus
+`X-Timestamp`/`X-Nonce`. Antworten sind JSON.
 
 | Methode | Pfad | Rolle | Zweck |
 |---|---|---|---|
@@ -247,7 +262,10 @@ Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 ## Konfiguration (Env)
 
 Siehe `.env.example`. Pflicht: `BRIDGE_MUSE_HMAC_SECRET`,
-`BRIDGE_OPENCODE_HMAC_SECRET` (verschieden, je ≥32 Zeichen). Optional:
+`BRIDGE_OPENCODE_HMAC_SECRET` (verschieden, je ≥32 Zeichen) und
+`BRIDGE_MUSE_BEARER_TOKEN` (≥43 Zeichen Base64url/Hex, verschieden von
+beiden HMAC-Secrets und `OPENCODE_SERVER_PASSWORD`, fehlt/ungültig =
+Startverweigerung). Optional:
 `BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
 `OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
 `OPENCODE_SERVER_PASSWORD` Pflicht), `OPENCODE_SERVER_USERNAME`,

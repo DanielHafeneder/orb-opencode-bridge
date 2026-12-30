@@ -18,6 +18,7 @@ VOLUME="bridge-itest-$$"
 CONTAINER="bridge-itest-$$"
 MUSE_SECRET="claude-itest-secret-mindestens-32-zeichen!!"
 OPENCODE_SECRET="opencode-itest-secret-mindestens-32-zeich!"
+MUSE_BEARER_TOKEN="itest-muse-bearer-token-0123456789abcdef-XYZ_"
 MARKER="itest-marker-$$"
 
 cleanup() {
@@ -44,7 +45,8 @@ run_bridge() {
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
     -v "$VOLUME:/data" \
     -e BRIDGE_MUSE_HMAC_SECRET="$MUSE_SECRET" \
-    -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
+    -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" -e BRIDGE_MUSE_BEARER_TOKEN="$MUSE_BEARER_TOKEN" \
+    -e BRIDGE_MUSE_BEARER_TOKEN="$MUSE_BEARER_TOKEN" \
     -e OPENCODE_URL= \
     "$IMAGE" >/dev/null
 }
@@ -107,7 +109,8 @@ docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
   -v "$VOLUME:/data" \
   -e BRIDGE_MUSE_HMAC_SECRET="$MUSE_SECRET" \
-  -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
+  -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" -e BRIDGE_MUSE_BEARER_TOKEN="$MUSE_BEARER_TOKEN" \
+    -e BRIDGE_MUSE_BEARER_TOKEN="$MUSE_BEARER_TOKEN" \
   -e OPENCODE_URL= \
   --entrypoint /bridge "$IMAGE" compact
 echo "Docker-Integrationstest BESTANDEN"

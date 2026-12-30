@@ -14,16 +14,17 @@ import (
 // Config aus Umgebungsvariablen. Geheimnisse nur ueber Env/.env auf dem
 // Mini-PC, niemals im Repo.
 type Config struct {
-	Host           string // nur Loopback (127.0.0.1/::1/localhost)
-	Port           int    // fest 8787, nur lokal; Tailnet-Zugriff via Tailscale Serve
-	ClaudeSecret   string // HMAC-Secret der Rolle Muse (Orb)
-	OpenCodeSecret string // HMAC-Secret der Rolle OpenCode, muss anders sein
-	DBPath         string
-	OpenCodeURL    string // leer = nur Queue, kein Forwarding
-	OpenCodeUser   string
-	OpenCodePass   string
-	MaxBodyBytes   int64
-	MaxQueueItems  int // aktive (pending+claimed+sending) Items
+	Host            string // nur Loopback (127.0.0.1/::1/localhost)
+	Port            int    // fest 8787, nur lokal; Tailnet-Zugriff via Tailscale Serve
+	ClaudeSecret    string // HMAC-Secret der Rolle Muse (Orb)
+	MuseBearerToken string // Bearer-Token nur Muse (Secure Vault), verschieden von allen Secrets
+	OpenCodeSecret  string // HMAC-Secret der Rolle OpenCode, muss anders sein
+	DBPath          string
+	OpenCodeURL     string // leer = nur Queue, kein Forwarding
+	OpenCodeUser    string
+	OpenCodePass    string
+	MaxBodyBytes    int64
+	MaxQueueItems   int // aktive (pending+claimed+sending) Items
 	// Ressourcenbegrenzung der Queue (Review e05b94b): Gesamtzahl
 	// gespeicherter Items inkl. done/delivered/dead, maximale
 	// Log-Dateigroesse und Aufbewahrung fuer Dead-Letter bzw.
@@ -100,6 +101,7 @@ func LoadConfig() (*Config, error) {
 		Host:                envOr("BRIDGE_HOST", "127.0.0.1"),
 		Port:                port,
 		ClaudeSecret:        os.Getenv("BRIDGE_MUSE_HMAC_SECRET"),
+		MuseBearerToken:     os.Getenv("BRIDGE_MUSE_BEARER_TOKEN"),
 		OpenCodeSecret:      os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
 		DBPath:              envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
 		OpenCodeURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
@@ -133,6 +135,12 @@ func (c *Config) Validate() error {
 	}
 	if c.ClaudeSecret == c.OpenCodeSecret {
 		return errors.New("BRIDGE_MUSE_HMAC_SECRET und BRIDGE_OPENCODE_HMAC_SECRET muessen verschieden sein (Rollentrennung)")
+	}
+	if err := ValidateMuseBearerToken(c.MuseBearerToken); err != nil {
+		return err
+	}
+	if c.MuseBearerToken == c.ClaudeSecret || c.MuseBearerToken == c.OpenCodeSecret || (c.OpenCodePass != "" && c.MuseBearerToken == c.OpenCodePass) {
+		return errors.New("BRIDGE_MUSE_BEARER_TOKEN muss von beiden HMAC-Secrets und OPENCODE_SERVER_PASSWORD verschieden sein")
 	}
 	if c.Port != 8787 {
 		return fmt.Errorf("BRIDGE_PORT muss 8787 sein (lokaler Bridge-Port, Tailnet extern 443 via Tailscale Serve): %d", c.Port)
@@ -255,4 +263,22 @@ func (c *Config) NoncePath() string {
 
 func (c *Config) Addr() string {
 	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+}
+
+// ValidateMuseBearerToken: Pflicht, fail-closed. Mind. 43 Zeichen
+// Base64url/Hex-Alphabet entspricht >=32 Byte Zufallsentropie, wenn wie
+// dokumentiert erzeugt (openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'
+// oder openssl rand -hex 32). Entropie selbst ist nicht messbar; Laenge,
+// Alphabet und Verschiedenheit werden erzwungen. Wert nie in Fehlern.
+func ValidateMuseBearerToken(tok string) error {
+	if len(tok) < 43 || len(tok) > 512 {
+		return errors.New("BRIDGE_MUSE_BEARER_TOKEN fehlt oder zu kurz (mind. 43 Zeichen, >=32 Byte Zufall, siehe .env.example)")
+	}
+	for _, r := range tok {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_'
+		if !ok {
+			return errors.New("BRIDGE_MUSE_BEARER_TOKEN ungueltiges Format (nur A-Za-z0-9_- , Base64url/Hex ohne Padding)")
+		}
+	}
+	return nil
 }

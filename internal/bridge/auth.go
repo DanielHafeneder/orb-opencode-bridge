@@ -3,6 +3,7 @@ package bridge
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -197,4 +198,68 @@ func (v *Verifier) NonceCount() int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return len(v.nonces)
+}
+
+// Bearer-Auth nur Muse: Authorization: Bearer <token> plus X-Timestamp
+// und X-Nonce (Replay-Schutz wie HMAC, Nonce persistent verbraucht).
+// Keine X-Signature erlaubt (keine gemischte Auth / kein Downgrade).
+var ErrBadBearer = errors.New("ungueltiges Bearer-Token")
+
+func CheckBearerToken(configured, authorization string) error {
+	if configured == "" {
+		return ErrBadBearer
+	}
+	scheme, tok, ok := strings.Cut(authorization, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" || strings.ContainsAny(tok, " \t") {
+		return ErrBadBearer
+	}
+	// Hashes vergleichen: konstante Zeit unabhaengig von Tokenlaenge.
+	a := sha256.Sum256([]byte(configured))
+	b := sha256.Sum256([]byte(tok))
+	if subtle.ConstantTimeCompare(a[:], b[:]) != 1 {
+		return ErrBadBearer
+	}
+	return nil
+}
+
+// ConsumeNonceOnly: Timestamp/Nonce pruefen und persistent verbrauchen,
+// ohne Signatur (Bearer-Pfad, Token bereits konstant-zeitig geprueft).
+func (v *Verifier) ConsumeNonceOnly(timestampHeader, nonce string) error {
+	if timestampHeader == "" || nonce == "" {
+		return ErrMissingAuth
+	}
+	if !validNonce(nonce) {
+		return ErrBadNonce
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(timestampHeader), 10, 64)
+	if err != nil {
+		return ErrStaleRequest
+	}
+	now := v.now()
+	reqTime := time.Unix(ts, 0)
+	if reqTime.Before(now.Add(-v.window)) || reqTime.After(now.Add(v.window)) {
+		return ErrStaleRequest
+	}
+	expires := reqTime.Add(v.window)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for n, exp := range v.nonces {
+		if now.After(exp) {
+			delete(v.nonces, n)
+		}
+	}
+	if _, seen := v.nonces[nonce]; seen {
+		return ErrReplay
+	}
+	if v.store != nil {
+		seen, err := v.store.Consume(v.role, nonce, expires, now)
+		if err != nil {
+			return ErrNonceStore
+		}
+		if seen {
+			return ErrReplay
+		}
+	}
+	v.nonces[nonce] = expires
+	return nil
 }

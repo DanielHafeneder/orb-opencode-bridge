@@ -220,7 +220,7 @@ func TestInvalidDirectionsParamsAndPayloads(t *testing.T) {
 func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	base := func() *Config {
 		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret,
-			OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024,
+			OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024,
 			MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
 	}
 	if err := base().Validate(); err != nil {

@@ -14,7 +14,7 @@ import (
 
 func testConfig() *Config {
 	return &Config{
-		Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret,
+		Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken,
 		DBPath: ":memory:", MaxBodyBytes: 256 * 1024, MaxQueueItems: 1000,
 		MaxAttempts: 3, ReplayWindow: 5 * time.Minute, RatePerMinute: 10000,
 		WorkerInterval: 10 * time.Millisecond,

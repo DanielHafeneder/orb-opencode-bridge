@@ -23,7 +23,7 @@ func TestValidateBindHost(t *testing.T) {
 
 func TestConfigValidate(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
 	}
 	if err := base().Validate(); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestConfigValidate(t *testing.T) {
 // kein Passwort noetig (reiner Queue-Betrieb).
 func TestOpenCodePasswordRequiredWithURL(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120, OpenCodeURL: "http://127.0.0.1:4096"}
+		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120, OpenCodeURL: "http://127.0.0.1:4096"}
 	}
 	for _, pass := range []string{"", "   "} {
 		c := base()
@@ -84,6 +84,7 @@ func TestOpenCodePasswordRequiredWithURL(t *testing.T) {
 func TestLoadConfigFromEnv(t *testing.T) {
 	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
+	t.Setenv("BRIDGE_MUSE_BEARER_TOKEN", testMuseBearerToken)
 	t.Setenv("BRIDGE_HOST", "127.0.0.1")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "test-passwort")
@@ -101,6 +102,7 @@ func TestLoadConfigFromEnv(t *testing.T) {
 func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
 	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
+	t.Setenv("BRIDGE_MUSE_BEARER_TOKEN", testMuseBearerToken)
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096")
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
 	if _, err := LoadConfig(); err == nil {
@@ -112,7 +114,7 @@ func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
 // Defaults kommen aus der Umgebung.
 func TestConfigQueueResourceLimits(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
 	}
 	c := base()
 	c.MaxStoredQueueItems = 50 // kleiner als aktive Grenze
@@ -133,6 +135,7 @@ func TestConfigQueueResourceLimits(t *testing.T) {
 	}
 	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
+	t.Setenv("BRIDGE_MUSE_BEARER_TOKEN", testMuseBearerToken)
 	t.Setenv("OPENCODE_URL", "")
 	t.Setenv("BRIDGE_MAX_STORED_QUEUE_ITEMS", "12345")
 	t.Setenv("BRIDGE_MAX_QUEUE_LOG_BYTES", "33554432")
