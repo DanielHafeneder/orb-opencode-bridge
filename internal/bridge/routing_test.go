@@ -16,7 +16,7 @@ func TestPromptMetadataDefaultAndConfigured(t *testing.T) {
 	ts, _, _, promptBody := v2Mock(t, "sess-9", "ok")
 	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.PollInterval = time.Millisecond
-	if _, err := c.Prompt(context.Background(), "Hallo", "sess-orch", "q-meta"); err != nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta"); err != nil {
 		t.Fatal(err)
 	}
 	var pb struct {
@@ -36,7 +36,7 @@ func TestPromptMetadataDefaultAndConfigured(t *testing.T) {
 		t.Fatalf("Standard-Metadata falsch: %s", *promptBody)
 	}
 	c.Agent, c.ProviderID, c.ModelID = "plan", "anthropic", "claude-sonnet-4-5"
-	if _, err := c.Prompt(context.Background(), "Hallo", "sess-orch", "q-meta-2"); err != nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-2"); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(*promptBody), &pb); err != nil {
@@ -45,9 +45,22 @@ func TestPromptMetadataDefaultAndConfigured(t *testing.T) {
 	if pb.Metadata.Agent != "plan" || pb.Metadata.Model.ProviderID != "anthropic" || pb.Metadata.Model.ModelID != "claude-sonnet-4-5" {
 		t.Fatalf("Konfigurierte Metadata falsch: %s", *promptBody)
 	}
+	// Bestehende Session: keine Default-Metadata, vorhandene
+	// Session-Einstellungen bleiben unangetastet.
+	c.Agent, c.ProviderID, c.ModelID = "build", "opencode", "muse-ember-1.1-free"
+	if _, err := c.Prompt(context.Background(), "Hallo", "sess-bestehend", "q-meta-existing"); err != nil {
+		t.Fatal(err)
+	}
+	var existing map[string]any
+	if json.Unmarshal([]byte(*promptBody), &existing) != nil {
+		t.Fatal(*promptBody)
+	}
+	if _, ok := existing["metadata"]; ok {
+		t.Fatalf("bestehende Session mit Default-Metadata ueberschrieben: %s", *promptBody)
+	}
 	// Ungueltige Metadata wird gar nicht gesendet.
 	c.Agent = "build; rm -rf"
-	if _, err := c.Prompt(context.Background(), "Hallo", "sess-orch", "q-meta-3"); err == nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-3"); err == nil {
 		t.Fatal("ungueltiger Agent akzeptiert")
 	}
 }
@@ -92,6 +105,27 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	if err != nil || code != http.StatusAccepted {
 		t.Fatalf("opencode-webhook: %d %v %s", code, err, raw)
 	}
+	var queued struct {
+		Queued string `json:"queued"`
+	}
+	if json.Unmarshal(raw, &queued) != nil || queued.Queued == "" {
+		t.Fatalf("Webhook ohne Queue-ID: %s", raw)
+	}
+	// reply_to bei pending (noch nicht geclaimt) wird abgelehnt.
+	code, _, _ = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "zu frueh", "session_id": "ses-orchestrator", "reply_to": queued.Queued})
+	if code != http.StatusConflict {
+		t.Fatalf("reply_to bei pending: HTTP %d", code)
+	}
+	// Unbekannte reply_to-ID wird abgelehnt.
+	code, _, _ = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "ins Leere", "session_id": "ses-orchestrator", "reply_to": "unbekannte-id-123"})
+	if code != http.StatusForbidden {
+		t.Fatalf("reply_to unbekannt: HTTP %d", code)
+	}
+	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 0 {
+		t.Fatalf("abgelehnte Rueckantworten in Queue: %+v", got)
+	}
 	code, raw, err = c.Do(ctx, http.MethodPost, "/queue/claim", map[string]any{"direction": DirToOrb})
 	if err != nil || code != 200 {
 		t.Fatalf("claim: %d %v", code, err)
@@ -130,6 +164,24 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 1 || got[0].ReplyTo != claim.Item.ID || got[0].SessionID != "ses-orchestrator" {
 		t.Fatalf("Rueckantwort-Queue falsch: %+v", got)
 	}
+	// Auftrag ack'en (done), Rueckantwort erneut: nur Duplikat-
+	// erkennung, kein zweiter Auftrag/Prompt.
+	code, _, err = c.Do(ctx, http.MethodPost, "/queue/ack", map[string]any{"id": claim.Item.ID})
+	if err != nil || code != 200 {
+		t.Fatalf("ack: %d %v", code, err)
+	}
+	code, raw, err = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "Ergebnis fuer Orchestrator", "session_id": "ses-orchestrator", "reply_to": claim.Item.ID})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("reply-duplicate bei done: %d %v %s", code, err, raw)
+	}
+	_ = json.Unmarshal(raw, &dupResp)
+	if !dupResp.Duplicate {
+		t.Fatalf("Rueckantwort bei done nicht idempotent: %s", raw)
+	}
+	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 1 {
+		t.Fatalf("Duplikat bei done eingereiht: %+v", got)
+	}
 	// Worker stellt genau einmal in die Orchestrator-Session zu.
 	srv := NewServer(cfg, q, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	srv.workerTick(ctx)
@@ -140,8 +192,8 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	if json.Unmarshal([]byte((*prompts)[0]), &pb) != nil || pb["text"] != "Ergebnis fuer Orchestrator" {
 		t.Fatalf("Prompt-Body falsch: %s", (*prompts)[0])
 	}
-	if _, ok := pb["metadata"]; !ok {
-		t.Fatalf("Prompt ohne Metadata: %s", (*prompts)[0])
+	if _, ok := pb["metadata"]; ok {
+		t.Fatalf("Orchestrator-Rueckantwort darf Session-Konfiguration nicht ueberschreiben: %s", (*prompts)[0])
 	}
 	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
 	if len(delivered) != 1 || delivered[0].SessionID != "ses-orchestrator" {
@@ -162,7 +214,7 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 // Unabhaengige Muse-Auftraege bekommen verschiedene Sessions,
 // explizite bekannte Session wird fortgesetzt.
 func TestIndependentSessionsDistinct(t *testing.T) {
-	oc, _ := mockOpenCode(t)
+	oc, prompts := mockOpenCode(t)
 	cfg := testConfig()
 	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	client.PollInterval = time.Millisecond
@@ -181,11 +233,36 @@ func TestIndependentSessionsDistinct(t *testing.T) {
 	if len(delivered) != 2 || delivered[0].SessionID == "" || delivered[0].SessionID == delivered[1].SessionID {
 		t.Fatalf("Sessions nicht unabhaengig: %+v", delivered)
 	}
-	// Explizit bekannte Session fortsetzen ist erlaubt.
+	// Neue Sessions erhalten Default-Metadata.
+	if len(*prompts) != 2 {
+		t.Fatalf("Prompts: %d", len(*prompts))
+	}
+	for _, rawPrompt := range *prompts {
+		var pb map[string]any
+		if json.Unmarshal([]byte(rawPrompt), &pb) != nil {
+			t.Fatal(rawPrompt)
+		}
+		if _, ok := pb["metadata"]; !ok {
+			t.Fatalf("neue Session ohne Default-Metadata: %s", rawPrompt)
+		}
+	}
+	// Explizit bekannte Session fortsetzen ist erlaubt, ohne
+	// Default-Metadata zu ueberschreiben.
 	code, _, err := c.Do(ctx, http.MethodPost, "/webhook/orb",
 		map[string]any{"kind": "prompt", "prompt": "weiter", "session_id": delivered[0].SessionID})
 	if err != nil || code != http.StatusAccepted {
 		t.Fatalf("explizite Session: %d %v", code, err)
+	}
+	srv.workerTick(ctx)
+	if len(*prompts) != 3 {
+		t.Fatalf("Prompts nach Fortsetzung: %d", len(*prompts))
+	}
+	var cont map[string]any
+	if json.Unmarshal([]byte((*prompts)[2]), &cont) != nil {
+		t.Fatal((*prompts)[2])
+	}
+	if _, ok := cont["metadata"]; ok {
+		t.Fatalf("bestehende Session mit Default-Metadata: %s", (*prompts)[2])
 	}
 }
 
@@ -222,5 +299,66 @@ func TestReplyRecoverySendingUnknown(t *testing.T) {
 	}
 	if pending := q2.List(DirToOpenCode, StatusPending, 10); len(pending) != 0 {
 		t.Fatalf("unknown darf nicht pending sein: %+v", pending)
+	}
+}
+
+// kind=result ohne/gueltige session_id: Pflicht, sonst 400 und
+// nichts in der Queue. kind=event ohne Session bleibt erlaubt.
+func TestOpenCodeResultRequiresSessionID(t *testing.T) {
+	ts, q, _ := newTestServer(t, testConfig(), nil)
+	ctx := context.Background()
+	for _, body := range []map[string]any{
+		{"kind": "result", "text": "ohne Session"},
+		{"kind": "result", "text": "kaputt", "session_id": "id mit leerzeichen"},
+		{"kind": "result", "text": "kaputt", "session_id": "../etc/passwd"},
+	} {
+		code, raw, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode", body)
+		if err != nil || code != http.StatusBadRequest {
+			t.Fatalf("result ohne gueltige session_id: %d %v %s", code, err, raw)
+		}
+	}
+	if got := q.List(DirToOrb, StatusPending, 10); len(got) != 0 {
+		t.Fatalf("abgelehnte results in Queue: %+v", got)
+	}
+	code, _, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "event", "text": "nur Ereignis"})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("event ohne Session: %d %v", code, err)
+	}
+	code, _, err = ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": "mit Session", "session_id": "ses-orchestrator"})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("result mit Session: %d %v", code, err)
+	}
+}
+
+// done ohne bereits existierende Rueckantwort: keine regulaere
+// Rueckantwort mehr moeglich (nur Duplikaterkennung).
+func TestReplyToDoneWithoutReplyRejected(t *testing.T) {
+	ts, _, c := newTestServer(t, testConfig(), nil)
+	ctx := context.Background()
+	code, raw, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": "Auftrag", "session_id": "ses-orch-done"})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("webhook: %d %v %s", code, err, raw)
+	}
+	code, raw, err = c.Do(ctx, http.MethodPost, "/queue/claim", map[string]any{"direction": DirToOrb})
+	if err != nil || code != 200 {
+		t.Fatalf("claim: %d %v", code, err)
+	}
+	var claim struct {
+		Item *Item `json:"item"`
+	}
+	if json.Unmarshal(raw, &claim) != nil || claim.Item == nil {
+		t.Fatalf("claim-Antwort: %s", raw)
+	}
+	code, _, err = c.Do(ctx, http.MethodPost, "/queue/ack", map[string]any{"id": claim.Item.ID})
+	if err != nil || code != 200 {
+		t.Fatalf("ack: %d %v", code, err)
+	}
+	code, _, _ = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "zu spaet", "session_id": "ses-orch-done", "reply_to": claim.Item.ID})
+	if code != http.StatusConflict {
+		t.Fatalf("reply_to bei done ohne Rueckantwort: HTTP %d", code)
 	}
 }

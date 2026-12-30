@@ -305,13 +305,36 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id muss die Orchestrator-Session des reply_to-Auftrags sein"})
 			return
 		}
-		if orig.Status != StatusClaimed && orig.Status != StatusDone && orig.Status != StatusPending {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist nicht mehr beantwortbar"})
+		// Nur ein bereits geclaimter Auftrag darf regulaer beantwortet
+		// werden. pending (inkl. abgelaufener Claim-Lease, Get liefert
+		// den effektiven Status) wird abgelehnt: Muse hat den Auftrag
+		// noch nicht uebernommen. done ist nur zur sicheren
+		// Duplikaterkennung erlaubt, wenn die Rueckantwort bereits
+		// existiert; dann liefert Add duplicate=true statt einen
+		// zweiten Prompt einzureihen. Alle anderen Zustaende
+		// (dead/unknown/sending/delivered) sind nicht beantwortbar.
+		switch orig.Status {
+		case StatusClaimed:
+		case StatusDone:
+			exists := false
+			for _, it := range s.queue.List(DirToOpenCode, "", 0) {
+				if it.ReplyTo == p.ReplyTo {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist bereits erledigt"})
+				return
+			}
+		default:
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist nicht geclaimt"})
 			return
 		}
-		if idemKey == "" {
-			idemKey = "reply:" + p.ReplyTo
-		}
+		// Idempotenz-Schluessel immer ableiten, nie vom Aufrufer
+		// ueberschreiben lassen: sonst koennte dieselbe Rueckantwort
+		// mit anderem Schluessel doppelt eingereiht werden.
+		idemKey = "reply:" + p.ReplyTo
 	} else if p.SessionID != "" && !s.queue.HasKnownSession(p.SessionID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id gehoert zu keiner Bridge-Aufgabe"})
 		return
@@ -367,6 +390,15 @@ func (s *Server) handleOpenCodeWebhook(w http.ResponseWriter, r *http.Request, b
 	}
 	if p.ReplyTo != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reply_to ist nur fuer Muse-Rueckantworten erlaubt"})
+		return
+	}
+	// kind=result ist ein Orchestrator-Auftrag an Muse: die
+	// Rueckantwort muss in die urspruengliche Session, daher ist
+	// eine gueltige session_id Pflicht. kind=event bleibt ohne
+	// Session erlaubt (reines Ereignis, nicht beantwortbar).
+	// parsePayload hat das Format bereits geprueft; hier fehlt sie.
+	if kind == "result" && p.SessionID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "session_id ist fuer kind=result Pflicht"})
 		return
 	}
 	// session_id ist die Orchestrator-Session: sie wird im Item

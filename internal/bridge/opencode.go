@@ -252,7 +252,13 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 	if sessionID != "" && !sessionPattern.MatchString(sessionID) {
 		return nil, errors.New("Session-ID ungueltig")
 	}
-	if sessionID == "" {
+	// Default-Metadata nur fuer eine neu erzeugte Muse-Session.
+	// Bei expliziter bestehender Session (inkl. Orchestrator-
+	// Rueckantwort) wird metadata komplett weggelassen, damit
+	// vorhandene Session-Einstellungen (Modell/Agent) nicht durch
+	// Defaults ueberschrieben werden.
+	newSession := sessionID == ""
+	if newSession {
 		if idempotencyKey == "" {
 			// Ohne Queue-ID keine deterministische Session-ID: lieber
 			// gar nicht senden als blind eine Session erzeugen.
@@ -281,30 +287,31 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 		}
 		sessionID = info.ID
 	}
-	agent, providerID, modelID := c.Agent, c.ProviderID, c.ModelID
-	if agent == "" {
-		agent = DefaultOpenCodeAgent
-	}
-	if providerID == "" {
-		providerID = DefaultOpenCodeProviderID
-	}
-	if modelID == "" {
-		modelID = DefaultOpenCodeModelID
-	}
-	if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
-		return nil, fmt.Errorf("%w: %v", errNotSent, err)
-	}
 	msgID := ""
-	// Metadata exakt wie die funktionierende OpenCode-Weboberflaeche:
-	// agent + model{providerID, modelID} im metadata-Objekt des
-	// Prompt-Bodys. Werte kommen aus der Konfiguration, nie aus dem
-	// Webhook-Payload (kein Einschmuggeln durch Aufrufer).
-	body := map[string]any{
-		"text": text,
-		"metadata": map[string]any{
+	body := map[string]any{"text": text}
+	if newSession {
+		agent, providerID, modelID := c.Agent, c.ProviderID, c.ModelID
+		if agent == "" {
+			agent = DefaultOpenCodeAgent
+		}
+		if providerID == "" {
+			providerID = DefaultOpenCodeProviderID
+		}
+		if modelID == "" {
+			modelID = DefaultOpenCodeModelID
+		}
+		if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
+			return nil, fmt.Errorf("%w: %v", errNotSent, err)
+		}
+		// Metadata exakt wie die funktionierende OpenCode-Weboberflaeche:
+		// agent + model{providerID, modelID} im metadata-Objekt des
+		// Prompt-Bodys. Werte kommen aus der Konfiguration, nie aus dem
+		// Webhook-Payload (kein Einschmuggeln durch Aufrufer). Nur bei
+		// neuer Session, siehe newSession oben.
+		body["metadata"] = map[string]any{
 			"agent": agent,
 			"model": map[string]any{"providerID": providerID, "modelID": modelID},
-		},
+		}
 	}
 	if idempotencyKey != "" {
 		msgID = promptMessageID(idempotencyKey)

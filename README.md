@@ -78,11 +78,18 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   der Bridge bekannt sind (selbst zugestellt oder von einer
   Orchestrator-Session gemeldet) – keine fremden/erratenen IDs.
   **OpenCode → Muse → OpenCode:** Die Orchestrator-Session sendet
-  `POST /webhook/opencode` mit `session_id`; sie wird im Queue-Item
-  persistiert und per Claim an Muse gegeben. Muse antwortet mit
-  `POST /webhook/orb` mit `prompt`, derselben `session_id` und
-  `reply_to` = ID des geclaimten Auftrags. Die Bridge prüft die
-  Übereinstimmung, leitet den Idempotenz-Schlüssel aus `reply_to` ab
+  `POST /webhook/opencode` mit `kind=result` und `session_id`
+  (für `result` Pflicht, fehlend/ungültig = 400; `kind=event` darf
+  ohne Session bleiben, ist dann aber nicht beantwortbar); sie wird
+  im Queue-Item persistiert und per Claim an Muse gegeben. Muse
+  antwortet mit `POST /webhook/orb` mit `prompt`, derselben
+  `session_id` und `reply_to` = ID des Auftrags. Eine Rückantwort
+  ist nur für einen bereits **geclaimten** Auftrag zulässig
+  (`pending`/unbekannt/falsche Session = Ablehnung); bei `done`
+  nur noch als idempotente Duplikaterkennung einer bereits
+  existierenden Rückantwort. Die Bridge prüft die
+  Übereinstimmung, leitet den Idempotenz-Schlüssel immer aus
+  `reply_to` ab (nicht vom Aufrufer überschreibbar)
   (dieselbe Rückantwort wird nie doppelt eingereiht/ausgeführt) und
   der Worker sendet den Prompt als neuen Turn in genau diese
   Session, mit denselben `sending`/`unknown`-Recovery-Regeln.
@@ -92,12 +99,16 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   kein Pfad/Query/Userinfo – sonst Startverweigerung), nur definierte
   HTTP-API (OpenCode 2.7.0 V2: `POST /api/session` mit
   `location.directory=/srv/opencode/workspace`,
-  `POST /api/session/{id}/prompt` mit `{"id","text","metadata":
-  {"agent":…,"model":{"providerID":…,"modelID":…}}}` (Metadata wie
-  die OpenCode-Weboberfläche, Werte aus `OPENCODE_DEFAULT_AGENT` /
+  `POST /api/session/{id}/prompt` mit `{"id","text"}` plus nur bei
+  einer **neu erzeugten** Muse-Session `metadata`:
+  `{"agent":…,"model":{"providerID":…,"modelID":…}}` (wie die
+  OpenCode-Weboberfläche, Werte aus `OPENCODE_DEFAULT_AGENT` /
   `OPENCODE_DEFAULT_PROVIDER_ID` / `OPENCODE_DEFAULT_MODEL_ID`,
   Standard `build` / `opencode` / `muse-ember-1.1-free`, nie aus dem
-  Webhook-Payload) – nur Annahme,
+  Webhook-Payload). Bei expliziter bestehender Session und bei
+  Orchestrator-Rückantworten wird `metadata` komplett weggelassen,
+  damit vorhandene Session-Einstellungen (Modell/Agent) nicht durch
+  Defaults überschrieben werden – nur Annahme,
   danach Polling `GET /api/session/{id}/message` bis zum idle-Marker
   des Turns, `GET /api/info`), keine Redirects auf fremde Hosts.
   Die Prompt-ID ist deterministisch aus der Queue-ID abgeleitet
@@ -268,7 +279,7 @@ HMAC (drei Signatur-Header) oder – nur Muse-Routen – Bearer plus
 |---|---|---|---|
 | GET | `/health` | – | Lebenszeichen |
 | POST | `/webhook/orb` | Muse | `{"kind":"prompt","prompt":"...","session_id":"?","reply_to":"?","idempotency_key":"?"}` → `202` |
-| POST | `/webhook/opencode` | OpenCode | `{"kind":"event"\|"result","text":"...","session_id":"?"}` → `202` |
+| POST | `/webhook/opencode` | OpenCode | `{"kind":"event"\|"result","text":"...","session_id":"bei result Pflicht"}` → `202` |
 | POST | `/queue/claim` | Muse | `{"direction":"to_orb","lease_seconds":300}` → älteste Nachricht oder `{"item":null}` |
 | POST | `/queue/ack` | Muse | `{"id":"..."}` nur `to_orb` |
 | POST | `/queue/nack` | Muse | `{"id":"...","error":"..."}` nur `to_orb` |
