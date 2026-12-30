@@ -209,7 +209,12 @@ type payload struct {
 	SessionID string `json:"session_id"`
 	// ReplyTo (nur /webhook/orb): ID des geclaimten to_orb-Auftrags,
 	// dessen Orchestrator-Session diese Antwort fortsetzt.
-	ReplyTo        string `json:"reply_to"`
+	ReplyTo string `json:"reply_to"`
+	// ReplyResume steuert nur die Rueckantwort auf ein to_orb-Auftrag
+	// (default true). false stellt die Muse-Antwort als synthetische
+	// Nachricht zu, ohne die Session zu starten (z.B. Transport-Session
+	// des synchronen muse_run-Tools).
+	ReplyResume    *bool `json:"reply_resume,omitempty"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -271,6 +276,10 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 	}
 	if kind != "prompt" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind muss prompt sein"})
+		return
+	}
+	if p.ReplyResume != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reply_resume ist nur fuer OpenCode-Auftraege erlaubt"})
 		return
 	}
 	if strings.TrimSpace(p.Prompt) == "" || p.Text != "" {
@@ -364,6 +373,10 @@ func (s *Server) handleOpenCodeWebhook(w http.ResponseWriter, r *http.Request, b
 	}
 	if p.ReplyTo != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reply_to ist nur fuer Muse-Rueckantworten erlaubt"})
+		return
+	}
+	if p.ReplyResume != nil && kind != "result" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reply_resume ist nur fuer kind=result erlaubt"})
 		return
 	}
 	// kind=result ist ein Orchestrator-Auftrag an Muse: die
@@ -541,7 +554,13 @@ func (s *Server) deliver(ctx context.Context, item *Item) error {
 		// Kein fsync-gesichertes sending -> keinesfalls POSTen.
 		return err
 	}
-	res, err := s.client.Prompt(ctx, p.Prompt, p.SessionID, item.ID, item.CreatedAt)
+	var res *PromptResult
+	replyResume := item.ReplyResume == nil || *item.ReplyResume
+	if p.ReplyTo != "" {
+		res, err = s.client.SyntheticReply(ctx, p.Prompt, p.SessionID, item.ID, p.ReplyTo, replyResume)
+	} else {
+		res, err = s.client.Prompt(ctx, p.Prompt, p.SessionID, item.ID, item.CreatedAt)
+	}
 	if err != nil {
 		if IsDeliveryUnknown(err) {
 			if merr := s.queue.MarkUnknown(item.ID, "Zustellergebnis unbekannt, manuelle Klaerung"); merr != nil {
@@ -566,6 +585,11 @@ func (s *Server) deliver(ctx context.Context, item *Item) error {
 	}
 	s.delivered.Add(1)
 	s.log.Info("Orb -> OpenCode zugestellt", "id", item.ID, "session", res.SessionID)
+	if p.ReplyTo != "" && !replyResume {
+		// Synchrone Tool-Antwort in einer Transport-Session: kein
+		// Agent-Turn, kein Ergebnis-Feedback an Orb.
+		return nil
+	}
 	// Antwort als Ereignis zurueck in die Orb-Queue, damit Orb das
 	// Ergebnis abholen kann, ohne synchron zu warten.
 	feedbackMap := map[string]any{

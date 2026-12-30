@@ -512,6 +512,192 @@ func TestOpenCodeV2PaginationOlderPage(t *testing.T) {
 	}
 }
 
+func TestOpenCodeSyntheticReplyRequestAndPoll(t *testing.T) {
+	var syntheticPath, syntheticBody string
+	var promptCalls atomic.Int32
+	var lastMsgID atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
+		promptCalls.Add(1)
+		w.Write([]byte(`{"data":{"id":"unexpected"}}`))
+	})
+	mux.HandleFunc("POST /api/session/{id}/synthetic", func(w http.ResponseWriter, r *http.Request) {
+		syntheticPath = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		syntheticBody = string(raw)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		lastMsgID.Store(b.ID)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `","type":"synthetic"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := lastMsgID.Load().(string)
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},` +
+			`{"id":"a1","type":"assistant","content":[{"type":"text","text":"Muse-Antwort"}]},` +
+			`{"id":"` + id + `","type":"synthetic"}]}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c.PollInterval = time.Millisecond
+	res, err := c.SyntheticReply(context.Background(), "Muse-Antwort", "ses_orch", "reply-queue-1", "orig-queue-1", true)
+	if err != nil || res.SessionID != "ses_orch" || res.Text != "Muse-Antwort" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if promptCalls.Load() != 0 {
+		t.Fatalf("SyntheticReply darf /prompt nicht aufrufen: %d", promptCalls.Load())
+	}
+	if syntheticPath != "/api/session/ses_orch/synthetic" {
+		t.Fatalf("Synthetic-Pfad falsch: %s", syntheticPath)
+	}
+	var pb map[string]any
+	if json.Unmarshal([]byte(syntheticBody), &pb) != nil {
+		t.Fatal(syntheticBody)
+	}
+	if pb["id"] != syntheticMessageID("reply-queue-1") {
+		t.Fatalf("Synthetic-ID nicht deterministisch: %s", syntheticBody)
+	}
+	if pb["text"] != "<background-result kind=\"muse\" queue=\"orig-queue-1\" state=\"completed\">\nMuse-Antwort\n</background-result>" {
+		t.Fatalf("Synthetic-Text falsch: %s", syntheticBody)
+	}
+	if pb["description"] != "Muse-Antwort (Queue-ID orig-queue-1)" {
+		t.Fatalf("Synthetic-Beschreibung falsch: %s", syntheticBody)
+	}
+	meta, ok := pb["metadata"].(map[string]any)
+	if !ok || meta["source"] != "orb-muse" || meta["queueID"] != "orig-queue-1" {
+		t.Fatalf("Synthetic-Metadaten falsch: %s", syntheticBody)
+	}
+	if pb["resume"] != true {
+		t.Fatalf("Synthetic-Resume falsch: %s", syntheticBody)
+	}
+	if syntheticMessageID("reply-queue-1") == syntheticMessageID("reply-queue-2") {
+		t.Fatal("Synthetic-ID kollidiert")
+	}
+}
+
+func TestOpenCodeSyntheticReplyNoResumeReturnsImmediately(t *testing.T) {
+	var syntheticBody string
+	var messageCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/session/{id}/synthetic", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		syntheticBody = string(raw)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `","type":"synthetic"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		messageCalls.Add(1)
+		w.Write([]byte(`{"data":[]}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c.PollTimeout = time.Second
+	res, err := c.SyntheticReply(context.Background(), "Transport-Antwort", "ses_transport", "reply-queue-2", "orig-queue-2", false)
+	if err != nil || res.SessionID != "ses_transport" || res.Text != "Transport-Antwort" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if messageCalls.Load() != 0 {
+		t.Fatalf("resume=false darf nicht auf Assistant-Turn warten: %d", messageCalls.Load())
+	}
+	var pb map[string]any
+	if json.Unmarshal([]byte(syntheticBody), &pb) != nil || pb["resume"] != false {
+		t.Fatalf("Synthetic-Resume=false fehlt: %s", syntheticBody)
+	}
+}
+
+func TestOpenCodeSyntheticReplyPollTimeoutUnknown(t *testing.T) {
+	var syntheticCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/session/{id}/synthetic", func(w http.ResponseWriter, r *http.Request) {
+		syntheticCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `","type":"synthetic"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[]}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c.PollInterval = time.Millisecond
+	c.PollTimeout = 20 * time.Millisecond
+	res, err := c.SyntheticReply(context.Background(), "x", "ses_1", "q-timeout", "r", true)
+	if res != nil || !IsDeliveryUnknown(err) {
+		t.Fatalf("res=%+v err=%v, erwartet unknown", res, err)
+	}
+	if syntheticCalls.Load() != 1 {
+		t.Fatalf("Synthetic-POST muss genau einmal erfolgen: %d", syntheticCalls.Load())
+	}
+}
+
+func TestOpenCodeSyntheticReplyRejectsInvalidInput(t *testing.T) {
+	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-passwort")
+	cases := []struct {
+		name, text, session, key, replyTo string
+	}{
+		{"leerer Text", "  ", "ses_1", "q", "r"},
+		{"leere Session", "x", "", "q", "r"},
+		{"ungueltige Session", "x", "../x", "q", "r"},
+		{"ohne Reply-To", "x", "ses_1", "q", ""},
+		{"ungueltiges Reply-To", "x", "ses_1", "q", "../r"},
+		{"ohne Idempotenz", "x", "ses_1", "", "r"},
+	}
+	for _, tc := range cases {
+		if _, err := c.SyntheticReply(context.Background(), tc.text, tc.session, tc.key, tc.replyTo, true); err == nil {
+			t.Fatalf("%s: akzeptiert", tc.name)
+		}
+	}
+}
+
+func TestOpenCodeSyntheticReplyInvalidAcceptanceUnknown(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":{"id":"msg_falsch"}}`))
+	}))
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	_, err := c.SyntheticReply(context.Background(), "x", "ses_1", "q", "r", true)
+	if !IsDeliveryUnknown(err) {
+		t.Fatalf("erwartet unknown, bekam %v", err)
+	}
+}
+
+func TestOpenCodeV2NextSyntheticWithoutIdleUnknown(t *testing.T) {
+	var lastMsgID atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/session/{id}/synthetic", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		lastMsgID.Store(b.ID)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := lastMsgID.Load().(string)
+		// desc: naechster synthetischer Hinweis, assistant (unser Turn), unser synthetic. Kein idle.
+		w.Write([]byte(`{"data":[{"id":"s2","type":"synthetic"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"teil"}]},{"id":"` + id + `","type":"synthetic"}]}`))
+	})
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c.PollInterval = time.Millisecond
+	res, err := c.SyntheticReply(context.Background(), "hi", "ses_1", "q-noidle-synth", "r", true)
+	if res != nil || !IsDeliveryUnknown(err) {
+		t.Fatalf("res=%+v err=%v, erwartet unknown ohne Teilantwort", res, err)
+	}
+}
+
 func TestOpenCodeV2PaginationMissingUserNoFalseResult(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
