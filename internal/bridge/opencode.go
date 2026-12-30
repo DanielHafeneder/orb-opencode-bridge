@@ -221,15 +221,25 @@ type v2Envelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// sessionIDForQueue: deterministische, gueltige Session-ID aus der
-// Queue-ID. Format laut Session.ID-Spec: ses_ + 12 Hex-Zeichen +
-// 14 Base62-Zeichen. Hex ist Teilmenge von Base62, daher erfuellt
-// ses_ + 26 Hex-Zeichen das Format. Die V2-API gibt bei bereits
-// vorhandener ID die bestehende Session unveraendert zurueck, ein
-// verlorener Create-Response erzeugt so keine zweite Session.
-func sessionIDForQueue(idempotencyKey string) string {
+// sessionIDForQueue: deterministische, gueltige Session-ID aus Queue-ID
+// und Erstellzeitpunkt. Format laut Session.ID-Spec: ses_ + 12 Hex-Zeichen
+// (invertierter Millisekunden-Zeitstempel, niedrige 48 Bit) + 14
+// Base62-Zeichen. Hex ist Teilmenge von Base62; die 14 Zeichen stammen
+// deterministisch aus dem Hash der Queue-ID. Der Zeitstempel muss aus dem
+// stabilen Queue-CreatedAt stammen, denn der OpenCode-Free-Tier-Gateway
+// prueft den eingebetteten Zeitstempel und lehnt Zufalls-Praefixe mit
+// FreeUsageLimitError ab. Die V2-API gibt bei bereits vorhandener ID die
+// bestehende Session unveraendert zurueck, ein verlorener Create-Response
+// erzeugt so keine zweite Session.
+func sessionIDForQueue(idempotencyKey string, createdAt time.Time) string {
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
 	sum := sha256.Sum256([]byte("orb-bridge-session:" + idempotencyKey))
-	return "ses_" + hex.EncodeToString(sum[:13])
+	tail := hex.EncodeToString(sum[6:13]) // 14 Hex-Zeichen, Teilmenge von Base62
+	current := uint64(createdAt.UnixMilli())<<12 | 1
+	prefix := fmt.Sprintf("%012x", ^current&0xffffffffffff)
+	return "ses_" + prefix + tail
 }
 
 // promptMessageID: deterministische Idempotenz-ID aus der Queue-ID.
@@ -244,8 +254,9 @@ func promptMessageID(idempotencyKey string) string {
 // auf die fertige Assistant-Antwort. Die Annahme-Antwort
 // (Session.Inbox.User) ist NICHT die fertige Antwort. Fertig ist ein
 // Turn erst, wenn nach unserer User-Nachricht ein idle-Marker steht.
-// Ohne SessionID wird eine neue Session im festen Workspace angelegt.
-func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotencyKey string) (*PromptResult, error) {
+// Ohne SessionID wird eine neue Session im festen Workspace angelegt;
+// createdAt stammt aus dem Queue-Item und bestimmt den Session-ID-Zeitstempel.
+func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotencyKey string, createdAt time.Time) (*PromptResult, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("Prompt leer")
 	}
@@ -277,7 +288,7 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 		if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
 			return nil, fmt.Errorf("%w: %v", errNotSent, err)
 		}
-		wantID := sessionIDForQueue(idempotencyKey)
+		wantID := sessionIDForQueue(idempotencyKey, createdAt)
 		// OpenCode V2 waehlt Agent und Modell beim Erstellen der Session.
 		// Prompt.metadata ist nur Anwendungsmetadatum und wird vom Modell
 		// nicht gesehen bzw. nicht zur Modell-/Agent-Auswahl verwendet.

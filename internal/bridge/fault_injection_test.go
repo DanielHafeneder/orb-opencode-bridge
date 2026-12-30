@@ -248,7 +248,7 @@ func TestPromptLostResponseNotRetriedUnknown(t *testing.T) {
 	defer ts.Close()
 	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.BackoffBase = time.Millisecond // MaxRetries bleibt 3
-	_, err := c.Prompt(context.Background(), "wichtig", "", "test-queue-id")
+	_, err := c.Prompt(context.Background(), "wichtig", "", "test-queue-id", testCreatedAt)
 	if !IsDeliveryUnknown(err) {
 		t.Fatalf("erwartet DeliveryUnknown, bekam %v", err)
 	}
@@ -269,7 +269,7 @@ func TestPrompt5xxNotRetriedUnknownAnd4xxDefinite(t *testing.T) {
 		}))
 		c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 		c.BackoffBase = time.Millisecond
-		_, err := c.Prompt(context.Background(), "x", "sess-1", "test-queue-id")
+		_, err := c.Prompt(context.Background(), "x", "sess-1", "test-queue-id", testCreatedAt)
 		ts.Close()
 		if IsDeliveryUnknown(err) != tc.unknown {
 			t.Fatalf("Status %d: unknown=%v err=%v", tc.status, IsDeliveryUnknown(err), err)

@@ -114,11 +114,15 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Die Prompt-ID ist deterministisch aus der Queue-ID abgeleitet
   (Idempotenz), POSTs werden trotzdem nie blind wiederholt; Timeout
   oder Fehler nach Annahme = `unknown`, manuelle Klärung.
-  Auch die Session-ID beim Anlegen ist deterministisch aus der
-  Queue-ID abgeleitet (`ses_` + 12 Hex + 14 Base62, wird als `id`
-  mitgesendet): eine bereits vorhandene Session mit dieser ID gibt
-  OpenCode unverändert zurück, ein unklarer Create-Ausgang wird
-  `unknown` statt blind eine zweite Session zu erzeugen.
+  Auch die Session-ID beim Anlegen ist deterministisch aus Queue-ID
+  und Queue-`CreatedAt` abgeleitet (`ses_` + 12 Hex für den
+  invertierten Millisekunden-Zeitstempel + 14 Base62, wird als `id`
+  mitgesendet). Der native Zeitstempel ist nötig, weil der
+  OpenCode-Free-Tier-Gateway Session-IDs mit unplausiblem
+  Zeitstempel-Präfix als `FreeUsageLimitError` ablehnt. Eine bereits
+  vorhandene Session mit dieser ID gibt OpenCode unverändert zurück,
+  ein unklarer Create-Ausgang wird `unknown` statt blind eine zweite
+  Session zu erzeugen.
   Fertig ist ein Turn nur mit Idle-Marker nach unserer
   User-Nachricht und `outcome=succeeded`; `failed`/`interrupted`
   sind Fehler ohne erneuten Prompt-POST, jeder andere Outcome-Wert
