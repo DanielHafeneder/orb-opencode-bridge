@@ -102,7 +102,7 @@ func TestClaudeCannotTouchToOpenCodeOrForgeEvents(t *testing.T) {
 		t.Fatalf("to_opencode wurde manipuliert: %+v err=%v", it, err)
 	}
 
-	// Ereignis faelschen: Claude-Secret auf OpenCode-Route -> 403.
+	// Ereignis faelschen: Muse-Secret auf OpenCode-Route -> 403.
 	code, _, _ = claude.Do(ctx, http.MethodPost, "/webhook/opencode",
 		map[string]any{"kind": "result", "text": "gefaelscht"})
 	mustCode(t, code, http.StatusForbidden, "Muse faelscht OpenCode-Ereignis")

@@ -99,7 +99,7 @@ func LoadConfig() (*Config, error) {
 	cfg := &Config{
 		Host:                envOr("BRIDGE_HOST", "127.0.0.1"),
 		Port:                port,
-		ClaudeSecret:        os.Getenv("BRIDGE_CLAUDE_HMAC_SECRET"),
+		ClaudeSecret:        os.Getenv("BRIDGE_MUSE_HMAC_SECRET"),
 		OpenCodeSecret:      os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
 		DBPath:              envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
 		OpenCodeURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
@@ -126,13 +126,13 @@ func LoadConfig() (*Config, error) {
 
 func (c *Config) Validate() error {
 	if len(c.ClaudeSecret) < 32 {
-		return errors.New("BRIDGE_CLAUDE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
+		return errors.New("BRIDGE_MUSE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
 	if len(c.OpenCodeSecret) < 32 {
 		return errors.New("BRIDGE_OPENCODE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
 	if c.ClaudeSecret == c.OpenCodeSecret {
-		return errors.New("BRIDGE_CLAUDE_HMAC_SECRET und BRIDGE_OPENCODE_HMAC_SECRET muessen verschieden sein (Rollentrennung)")
+		return errors.New("BRIDGE_MUSE_HMAC_SECRET und BRIDGE_OPENCODE_HMAC_SECRET muessen verschieden sein (Rollentrennung)")
 	}
 	if c.Port != 8787 {
 		return fmt.Errorf("BRIDGE_PORT muss 8787 sein (lokaler Bridge-Port, Tailnet extern 443 via Tailscale Serve): %d", c.Port)

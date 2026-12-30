@@ -135,7 +135,7 @@ func serve(log *slog.Logger) error {
 }
 
 // bridgeClientFromEnv liest das Secret der jeweiligen Rolle. Muse-CLI
-// (send-opencode/poll/ack) nutzt BRIDGE_CLAUDE_HMAC_SECRET, die
+// (send-opencode/poll/ack) nutzt BRIDGE_MUSE_HMAC_SECRET, die
 // OpenCode-Seite (send-orb) BRIDGE_OPENCODE_HMAC_SECRET. Kein gemeinsames
 // Secret mehr.
 func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
@@ -143,7 +143,7 @@ func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
 	if base == "" {
 		base = "http://127.0.0.1:8787"
 	}
-	varName := "BRIDGE_CLAUDE_HMAC_SECRET"
+	varName := "BRIDGE_MUSE_HMAC_SECRET"
 	if role == bridge.RoleOpenCode {
 		varName = "BRIDGE_OPENCODE_HMAC_SECRET"
 	}

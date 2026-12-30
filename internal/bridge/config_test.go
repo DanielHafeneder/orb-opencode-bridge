@@ -82,7 +82,7 @@ func TestOpenCodePasswordRequiredWithURL(t *testing.T) {
 }
 
 func TestLoadConfigFromEnv(t *testing.T) {
-	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
+	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
 	t.Setenv("BRIDGE_HOST", "127.0.0.1")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
@@ -99,7 +99,7 @@ func TestLoadConfigFromEnv(t *testing.T) {
 // LoadConfig verweigert den Start, wenn OPENCODE_URL gesetzt, aber
 // kein Passwort in der Umgebung ist.
 func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
-	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
+	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096")
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
@@ -131,7 +131,7 @@ func TestConfigQueueResourceLimits(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("gueltige Grenzen abgelehnt: %v", err)
 	}
-	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
+	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
 	t.Setenv("OPENCODE_URL", "")
 	t.Setenv("BRIDGE_MAX_STORED_QUEUE_ITEMS", "12345")

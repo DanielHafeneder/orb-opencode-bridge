@@ -43,7 +43,7 @@ run_bridge() {
     --security-opt no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
     -v "$VOLUME:/data" \
-    -e BRIDGE_CLAUDE_HMAC_SECRET="$CLAUDE_SECRET" \
+    -e BRIDGE_MUSE_HMAC_SECRET="$CLAUDE_SECRET" \
     -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
     -e OPENCODE_URL= \
     "$IMAGE" >/dev/null
@@ -106,7 +106,7 @@ docker rm -f "$CONTAINER" >/dev/null
 docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
   -v "$VOLUME:/data" \
-  -e BRIDGE_CLAUDE_HMAC_SECRET="$CLAUDE_SECRET" \
+  -e BRIDGE_MUSE_HMAC_SECRET="$CLAUDE_SECRET" \
   -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
   -e OPENCODE_URL= \
   --entrypoint /bridge "$IMAGE" compact

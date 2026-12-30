@@ -22,7 +22,7 @@ ergibt sich nur daraus, welches Secret die Signatur verifiziert – sie kann
 nicht per Header oder Payload behauptet werden. Eine gültige Signatur der
 falschen Rolle ergibt **403**, eine ungültige **401**.
 
-| Route | Muse (`BRIDGE_CLAUDE_HMAC_SECRET`) | OpenCode (`BRIDGE_OPENCODE_HMAC_SECRET`) |
+| Route | Muse (`BRIDGE_MUSE_HMAC_SECRET`) | OpenCode (`BRIDGE_OPENCODE_HMAC_SECRET`) |
 |---|---|---|
 | `POST /webhook/orb` (Aufgabe an OpenCode) | ✅ | ❌ 403 |
 | `POST /webhook/opencode` (Ergebnis an Muse) | ❌ 403 | ✅ |
@@ -52,7 +52,7 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Annahme: genau eine Bridge-Instanz pro Volume.
 - **Secrets:** je Rolle mind. 32 Zeichen, müssen verschieden sein (Start
   verweigert sonst), nur in `.env` auf dem Host (Dateirechte 600), nie im
-  Repo. Claude-Secret kennt nur die Claude-Seite, OpenCode-Secret nur die
+  Repo. Muse-Secret kennt nur die Muse-Seite, OpenCode-Secret nur die
   OpenCode-Seite; der Bridge-Server kennt beide zum Verifizieren.
 - **Strikte Payloads:** nur erlaubte JSON-Felder (unbekannte = 400, kein
   Einschmuggeln von `tools`/`direction`/…), nur ein JSON-Objekt,
@@ -154,7 +154,7 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
    ```
 2. `.env.example` nach `.env` kopieren (`chmod 600 .env`), **zwei**
    verschiedene Secrets erzeugen (je `openssl rand -hex 32`) und eintragen:
-   `BRIDGE_CLAUDE_HMAC_SECRET`, `BRIDGE_OPENCODE_HMAC_SECRET`.
+   `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_OPENCODE_HMAC_SECRET`.
 3. `docker compose up -d --build`
 4. Tailscale Serve wie oben (`--https=443`, Ziel 8787), **kein Funnel**.
 
@@ -164,8 +164,8 @@ Ohne Docker: `go build -o bridge . && ./bridge serve` (Go ≥ 1.24),
 ## Benutzen (CLI im selben Binary)
 
 ```sh
-# Claude-Seite (nur Claude-Secret):
-export BRIDGE_CLAUDE_HMAC_SECRET='...'
+# Muse-Seite (nur Muse-Secret):
+export BRIDGE_MUSE_HMAC_SECRET='...'
 ./bridge send-opencode "Baue Feature X und melde dich"
 ./bridge poll            # nächste to_orb-Nachricht claimen (nur to_orb)
 ./bridge ack <id>
@@ -176,7 +176,7 @@ export BRIDGE_OPENCODE_HMAC_SECRET='...'
 ./bridge compact
 ```
 
-`BRIDGE_URL` Standard `http://127.0.0.1:8787`, von der Claude-Seite die
+`BRIDGE_URL` Standard `http://127.0.0.1:8787`, von der Muse-Seite die
 Tailscale-Serve-URL `https://<maschine>.<tailnet>.ts.net` (Port 443).
 
 ## HTTP-API
@@ -224,7 +224,7 @@ Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 
 ## Konfiguration (Env)
 
-Siehe `.env.example`. Pflicht: `BRIDGE_CLAUDE_HMAC_SECRET`,
+Siehe `.env.example`. Pflicht: `BRIDGE_MUSE_HMAC_SECRET`,
 `BRIDGE_OPENCODE_HMAC_SECRET` (verschieden, je ≥32 Zeichen). Optional:
 `BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
 `OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
