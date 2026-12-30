@@ -39,7 +39,7 @@ func TestSessionAgentModelDefaultAndConfigured(t *testing.T) {
 			}
 		}
 	}
-	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta"); err != nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta", testCreatedAt); err != nil {
 		t.Fatal(err)
 	}
 	var sb sessionCreate
@@ -51,7 +51,7 @@ func TestSessionAgentModelDefaultAndConfigured(t *testing.T) {
 	}
 	assertPromptWithoutRoutingMetadata()
 	c.Agent, c.ProviderID, c.ModelID = "plan", "anthropic", "claude-sonnet-4-5"
-	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-2"); err != nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-2", testCreatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal([]byte(*sessionBody), &sb); err != nil {
@@ -65,7 +65,7 @@ func TestSessionAgentModelDefaultAndConfigured(t *testing.T) {
 	// von Agent/Modell) und keine Routing-Metadaten im Prompt.
 	c.Agent, c.ProviderID, c.ModelID = "build", "opencode", "muse-ember-1.1-free"
 	before := *sessionBody
-	if _, err := c.Prompt(context.Background(), "Hallo", "sess-bestehend", "q-meta-existing"); err != nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "sess-bestehend", "q-meta-existing", testCreatedAt); err != nil {
 		t.Fatal(err)
 	}
 	if *sessionBody != before {
@@ -74,7 +74,7 @@ func TestSessionAgentModelDefaultAndConfigured(t *testing.T) {
 	assertPromptWithoutRoutingMetadata()
 	// Ungueltiger Agent wird gar nicht gesendet.
 	c.Agent = "build; rm -rf"
-	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-3"); err == nil {
+	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-3", testCreatedAt); err == nil {
 		t.Fatal("ungueltiger Agent akzeptiert")
 	}
 	if *sessionBody != before {
@@ -252,6 +252,11 @@ func TestIndependentSessionsDistinct(t *testing.T) {
 	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
 	if len(delivered) != 2 || delivered[0].SessionID == "" || delivered[0].SessionID == delivered[1].SessionID {
 		t.Fatalf("Sessions nicht unabhaengig: %+v", delivered)
+	}
+	for _, it := range delivered {
+		if got, want := sessionIDMillis(t, it.SessionID), it.CreatedAt.UnixMilli()&(1<<36-1); got != want {
+			t.Fatalf("Session-ID-Zeitstempel %d != Queue-CreatedAt %d (%s)", got, want, it.SessionID)
+		}
 	}
 	// Jede neue Session erhaelt die konfigurierten Defaults fuer
 	// Agent und Modell beim Session-Create; Prompts enthalten keine
