@@ -95,6 +95,12 @@ func (c *OpenCodeClient) do(ctx context.Context, method, path string, payload an
 }
 
 func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payload any) (json.RawMessage, error) {
+	// Zweite Verteidigungslinie neben Config.Validate: niemals ohne
+	// Basic Auth mit OpenCode sprechen, auch bei direkter
+	// Client-Konstruktion. Kein Passwortwert in der Meldung.
+	if strings.TrimSpace(c.Password) == "" {
+		return nil, errors.New("OPENCODE_SERVER_PASSWORD fehlt oder leer (Basic Auth Pflicht)")
+	}
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -109,9 +115,7 @@ func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payloa
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.Password != "" {
-		req.SetBasicAuth(c.Username, c.Password)
-	}
+	req.SetBasicAuth(c.Username, c.Password)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("OpenCode nicht erreichbar: %w", err)

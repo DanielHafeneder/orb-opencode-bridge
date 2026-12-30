@@ -114,7 +114,7 @@ func TestOpenCodeToOrbFlow(t *testing.T) {
 func TestOrbToOpenCodeWorkerDelivery(t *testing.T) {
 	oc, prompts := mockOpenCode(t)
 	cfg := testConfig()
-	client := NewOpenCodeClient(oc.URL, "opencode", "")
+	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	_, q, c := newTestServer(t, cfg, client)
 
 	code, raw, err := c.Do(context.Background(), http.MethodPost, "/webhook/orb",
@@ -194,7 +194,7 @@ func TestWorkerDeadLettersAfterMaxAttempts(t *testing.T) {
 	dead.Close()
 	cfg := testConfig()
 	cfg.MaxAttempts = 2
-	client := NewOpenCodeClient(deadURL, "opencode", "")
+	client := NewOpenCodeClient(deadURL, "opencode", "test-passwort")
 	client.MaxRetries = 0
 	client.BackoffBase = time.Millisecond
 	_, q, c := newTestServer(t, cfg, client)
@@ -229,7 +229,7 @@ func TestSyncWaitDelivery(t *testing.T) {
 	oc, _ := mockOpenCode(t)
 	cfg := testConfig()
 	cfg.OpenCodeWait = true
-	client := NewOpenCodeClient(oc.URL, "opencode", "")
+	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	_, _, c := newTestServer(t, cfg, client)
 	code, raw, err := c.Do(context.Background(), http.MethodPost, "/webhook/orb", map[string]any{"kind": "prompt", "prompt": "hi"})
 	if err != nil || code != http.StatusAccepted || !strings.Contains(string(raw), `"delivered":true`) {

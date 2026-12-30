@@ -61,6 +61,8 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   HTTP-API (`POST /session`, `POST /session/{id}/message` mit reinem
   Text-Part, `GET /global/health`), keine Redirects auf fremde Hosts,
   Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
+  Ist `OPENCODE_URL` gesetzt, ist das Passwort Pflicht: fehlend/leer
+  verweigert den Start, und der Client sendet niemals ohne Basic Auth.
 - **Logging/Fehler:** keine Secrets, keine Prompts, keine OpenCode-
   Antwort-Bodies in Logs oder Fehlermeldungen; generische Fehlertexte
   (durch Test mit Markern für Prompt/Antwort/Secrets abgesichert).
@@ -116,7 +118,10 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
 
 - **Persistente Queue** als append-only JSONL-Log mit `fsync` vor jeder
   Erfolgsantwort; Neustart stellt den Zustand per Replay wieder her.
-  Eine abgerissene letzte Zeile (Absturz) wird toleriert.
+  Nur eine abgerissene, nicht mit Newline abgeschlossene letzte Zeile
+  (Absturz mitten im Schreiben) wird toleriert; eine fehlerhafte Zeile
+  innerhalb des Logs ist ein klarer Startfehler (Zeilennummer, kein
+  Inhalt), statt stillschweigend übersprungen zu werden.
 - **At-least-once:** Claim mit Lease, Ack/Nack, Dead-Letter nach
   `BRIDGE_MAX_ATTEMPTS` Fehlversuchen statt Endlosschleife.
 - **Idempotenz:** `idempotency_key` pro Richtung genamespaced, verhindert
@@ -202,8 +207,8 @@ Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 Siehe `.env.example`. Pflicht: `BRIDGE_CLAUDE_HMAC_SECRET`,
 `BRIDGE_OPENCODE_HMAC_SECRET` (verschieden, je ≥32 Zeichen). Optional:
 `BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
-`OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer),
-`OPENCODE_SERVER_USERNAME`/`OPENCODE_SERVER_PASSWORD`,
+`OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
+`OPENCODE_SERVER_PASSWORD` Pflicht), `OPENCODE_SERVER_USERNAME`,
 `BRIDGE_MAX_BODY_BYTES` (≤256 KiB), `BRIDGE_MAX_QUEUE_ITEMS`,
 `BRIDGE_MAX_ATTEMPTS`, `BRIDGE_RATE_PER_MINUTE`, `BRIDGE_OPENCODE_WAIT=1`.
 Das alte gemeinsame `BRIDGE_HMAC_SECRET` wird nicht mehr gelesen.

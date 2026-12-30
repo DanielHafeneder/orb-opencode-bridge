@@ -126,6 +126,12 @@ func (c *Config) Validate() error {
 		if err := ValidateOpenCodeURL(c.OpenCodeURL); err != nil {
 			return err
 		}
+		// Mit OpenCode-Anbindung ist Basic Auth Pflicht: ohne Passwort
+		// wuerde die Bridge versehentlich unauthentifiziert mit
+		// OpenCode sprechen. Fehlermeldung ohne Passwortwert.
+		if strings.TrimSpace(c.OpenCodePass) == "" {
+			return errors.New("OPENCODE_SERVER_PASSWORD fehlt oder leer (Pflicht, wenn OPENCODE_URL gesetzt ist)")
+		}
 	}
 	return nil
 }

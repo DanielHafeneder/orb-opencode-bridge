@@ -55,7 +55,7 @@ func TestOpenCodePromptExistingSession(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	if _, err := c.Prompt(context.Background(), "weiter", "bestehend"); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestOpenCodeRetriesOn5xxNotOn4xx(t *testing.T) {
 		w.Write([]byte(`{"healthy":true}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.BackoffBase = time.Millisecond
 	if _, err := c.Health(context.Background()); err != nil {
 		t.Fatalf("Health nach Retries: %v", err)
@@ -103,8 +103,29 @@ func TestOpenCodeRetriesOn5xxNotOn4xx(t *testing.T) {
 	}
 }
 
+// Client spricht niemals ohne Basic Auth: ohne Passwort geht gar
+// kein Request raus.
+func TestOpenCodeClientRefusesWithoutPassword(t *testing.T) {
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Write([]byte(`{"healthy":true}`))
+	}))
+	defer ts.Close()
+	for _, pass := range []string{"", "   "} {
+		c := NewOpenCodeClient(ts.URL, "opencode", pass)
+		c.MaxRetries = 0
+		if _, err := c.Health(context.Background()); err == nil {
+			t.Fatalf("Health ohne Passwort (%q) akzeptiert", pass)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("Request ohne Passwort gesendet: %d Aufrufe", calls.Load())
+	}
+}
+
 func TestOpenCodeEmptyPromptRejected(t *testing.T) {
-	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "")
+	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-passwort")
 	if _, err := c.Prompt(context.Background(), "   ", ""); err == nil {
 		t.Fatal("leerer Prompt akzeptiert")
 	}
@@ -115,7 +136,7 @@ func TestOpenCodeSessionWithoutID(t *testing.T) {
 		w.Write([]byte(`{"keine":"id"}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.MaxRetries = 0
 	_, err := c.Prompt(context.Background(), "hi", "")
 	if err == nil || !strings.Contains(err.Error(), "ohne ID") {

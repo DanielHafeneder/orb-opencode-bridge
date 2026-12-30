@@ -2,11 +2,13 @@ package bridge
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -124,24 +126,89 @@ func (q *Queue) replay() error {
 		return fmt.Errorf("Queue lesen: %w", err)
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	// Zeilenweise mit Newline-Erkennung lesen (Scanner wuerde nicht
+	// verraten, ob die letzte Zeile abgeschlossen war): Nur eine
+	// unvollstaendige, nicht mit Newline abgeschlossene letzte Zeile
+	// darf ignoriert werden (Absturz mitten im Schreiben, nie
+	// bestaetigt). Jede fehlerhafte Zeile innerhalb des Logs ist
+	// dagegen ein klarer Startfehler statt stiller Ignorierung, damit
+	// beschaedigte Eintraege nicht unbemerkt verloren gehen. Die
+	// Fehlermeldung nennt nur die Zeilennummer, nie den Inhalt
+	// (koennte Prompts enthalten).
+	r := bufio.NewReaderSize(f, 64*1024)
 	line := 0
-	for sc.Scan() {
-		line++
-		raw := sc.Bytes()
-		if len(raw) == 0 {
-			continue
+	for {
+		raw, err := readLogLine(r)
+		complete := err == nil // Zeile mit Newline abgeschlossen
+		if len(raw) > 0 {
+			line++
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 {
+				var ev event
+				if jerr := json.Unmarshal(trimmed, &ev); jerr != nil {
+					if !complete && errors.Is(err, io.EOF) {
+						return nil // abgerissene letzte Zeile
+					}
+					return fmt.Errorf("Queue-Log beschaedigt: Zeile %d ist kein gueltiges JSON: %w", line, jerr)
+				}
+				if verr := validateEvent(ev); verr != nil {
+					if !complete && errors.Is(err, io.EOF) {
+						return nil // abgerissene letzte Zeile
+					}
+					return fmt.Errorf("Queue-Log beschaedigt: Zeile %d: %w", line, verr)
+				}
+				q.apply(ev)
+			}
 		}
-		var ev event
-		if err := json.Unmarshal(raw, &ev); err != nil {
-			// Eine abgerissene letzte Zeile (Absturz mitten im Schreiben)
-			// darf den Start nicht verhindern; sie war nie bestaetigt.
-			continue
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-		q.apply(ev)
+		if err != nil {
+			return fmt.Errorf("Queue lesen: %w", err)
+		}
 	}
-	return sc.Err()
+}
+
+// readLogLine liest eine Zeile inkl. Newline, gedeckelt auf 4 MiB
+// (wie zuvor der Scanner), damit eine beschaedigte Datei nicht
+// unbegrenzt Speicher belegt. io.EOF ohne Newline = abgerissene
+// letzte Zeile.
+func readLogLine(r *bufio.Reader) ([]byte, error) {
+	const maxLine = 4 * 1024 * 1024
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if len(buf) > maxLine {
+			return nil, fmt.Errorf("Queue-Log-Zeile laenger als %d Bytes", maxLine)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, err
+	}
+}
+
+// validateEvent prueft, ob ein Replay-Eintrag ein bekanntes, vollstaendiges
+// Event ist. Unbekannte Typen oder fehlende Pflichtfelder gelten als
+// beschaedigt und duerfen nicht stillschweigend uebersprungen werden.
+func validateEvent(ev event) error {
+	switch ev.Type {
+	case "add":
+		if ev.Item == nil || ev.Item.ID == "" {
+			return errors.New("add-Event ohne Item/ID")
+		}
+		if ev.Item.Direction != DirToOpenCode && ev.Item.Direction != DirToOrb {
+			return errors.New("add-Event mit ungueltiger Richtung")
+		}
+	case "claim", "ack", "nack", "delivered", "dead":
+		if ev.ID == "" {
+			return fmt.Errorf("%s-Event ohne ID", ev.Type)
+		}
+	default:
+		return fmt.Errorf("unbekannter Event-Typ %q", ev.Type)
+	}
+	return nil
 }
 
 func (q *Queue) apply(ev event) {

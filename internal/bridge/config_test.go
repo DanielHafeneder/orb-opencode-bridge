@@ -1,6 +1,9 @@
 package bridge
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateBindHost(t *testing.T) {
 	ok := []string{"127.0.0.1", "::1", "localhost"}
@@ -46,16 +49,60 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+// OPENCODE_URL gesetzt => OPENCODE_SERVER_PASSWORD Pflicht. Fehlend
+// oder leer verweigert den Start, vorhanden ist ok, ohne URL ist
+// kein Passwort noetig (reiner Queue-Betrieb).
+func TestOpenCodePasswordRequiredWithURL(t *testing.T) {
+	base := func() *Config {
+		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120, OpenCodeURL: "http://127.0.0.1:4096"}
+	}
+	for _, pass := range []string{"", "   "} {
+		c := base()
+		c.OpenCodePass = pass
+		err := c.Validate()
+		if err == nil {
+			t.Fatalf("OPENCODE_URL ohne Passwort (%q) akzeptiert", pass)
+		}
+		if !strings.Contains(err.Error(), "OPENCODE_SERVER_PASSWORD") {
+			t.Fatalf("Fehlermeldung nennt Variable nicht: %v", err)
+		}
+	}
+	c := base()
+	c.OpenCodePass = "test-passwort-marker"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("mit Passwort abgelehnt: %v", err)
+	}
+	c = base()
+	c.OpenCodeURL = ""
+	c.OpenCodePass = ""
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Queue-Betrieb ohne URL/Passwort abgelehnt: %v", err)
+	}
+}
+
 func TestLoadConfigFromEnv(t *testing.T) {
 	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
 	t.Setenv("BRIDGE_HOST", "127.0.0.1")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
+	t.Setenv("OPENCODE_SERVER_PASSWORD", "test-passwort")
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Host != "127.0.0.1" || cfg.OpenCodeURL != "http://127.0.0.1:4096" {
 		t.Fatalf("Config falsch: %+v", cfg)
+	}
+}
+
+// LoadConfig verweigert den Start, wenn OPENCODE_URL gesetzt, aber
+// kein Passwort in der Umgebung ist.
+func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
+	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
+	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
+	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096")
+	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("LoadConfig ohne OpenCode-Passwort akzeptiert")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,6 +148,64 @@ func TestQueueTornLastLineTolerated(t *testing.T) {
 	defer q2.Close()
 	if _, err := q2.Get(it.ID); err != nil {
 		t.Fatalf("bestaetigte Nachricht verloren: %v", err)
+	}
+}
+
+// Beschaedigte Zeile innerhalb des Logs (mit Newline abgeschlossen,
+// weitere gueltige Zeilen danach) muss ein klarer Startfehler sein,
+// keine stille Ignorierung. Fehlermeldung ohne Zeileninhalt.
+func TestQueueCorruptMiddleLineFailsStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, _ := NewQueue(path, 100)
+	if _, _, err := q.Add(DirToOrb, "event", json.RawMessage(`{"text":"a"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("{\"type\":\"add\",\"item\":{\"id\":\"kaputt-geheim-marker\"\n") // kaputt, aber mit Newline
+	f.WriteString("{\"type\":\"ack\",\"id\":\"egal\"}\n")
+	f.Close()
+	_, err := NewQueue(path, 100)
+	if err == nil {
+		t.Fatal("beschaedigte mittlere Zeile still ignoriert")
+	}
+	if got := err.Error(); strings.Contains(got, "kaputt-geheim-marker") {
+		t.Fatalf("Fehlermeldung enthaelt Log-Inhalt: %s", got)
+	}
+	if got := err.Error(); !strings.Contains(got, "Zeile 2") {
+		t.Fatalf("Fehlermeldung ohne Zeilennummer: %s", got)
+	}
+}
+
+// Auch eine syntaktisch gueltige, aber inhaltlich beschaedigte Zeile
+// (unbekannter Event-Typ) innerhalb des Logs ist ein Startfehler.
+func TestQueueUnknownEventMiddleLineFailsStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, _ := NewQueue(path, 100)
+	q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+	q.Close()
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("{\"type\":\"voellig-unbekannt\"}\n")
+	f.WriteString("{\"type\":\"ack\",\"id\":\"egal\"}\n")
+	f.Close()
+	if _, err := NewQueue(path, 100); err == nil {
+		t.Fatal("unbekannter Event-Typ still ignoriert")
+	}
+}
+
+// Beschaedigte letzte Zeile MIT Newline ist kein Crash-Rest, sondern
+// Beschaedigung: Startfehler. Nur ohne Newline darf sie fehlen
+// (TestQueueTornLastLineTolerated).
+func TestQueueCorruptLastLineWithNewlineFailsStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, _ := NewQueue(path, 100)
+	q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+	q.Close()
+	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("das ist kein json\n")
+	f.Close()
+	if _, err := NewQueue(path, 100); err == nil {
+		t.Fatal("beschaedigte letzte Zeile mit Newline still ignoriert")
 	}
 }
 

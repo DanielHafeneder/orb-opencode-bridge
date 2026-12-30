@@ -249,8 +249,12 @@ func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	}
 	c = base()
 	c.OpenCodeURL = "http://127.0.0.1:4096"
+	if err := c.Validate(); err == nil {
+		t.Fatal("OPENCODE_URL ohne Passwort akzeptiert")
+	}
+	c.OpenCodePass = "test-passwort"
 	if err := c.Validate(); err != nil {
-		t.Fatalf("gueltige OPENCODE_URL abgelehnt: %v", err)
+		t.Fatalf("gueltige OPENCODE_URL mit Passwort abgelehnt: %v", err)
 	}
 	c = base()
 	c.Port = 9999
