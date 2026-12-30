@@ -700,15 +700,27 @@ func (q *Queue) compactLocked() error {
 		}
 		return items[i].CreatedAt.Before(items[j].CreatedAt)
 	})
-	// Snapshot serialisieren; Groesse wird neue logBytes-Basis.
-	var buf bytes.Buffer
+	// MaxLogBytes gilt auch fuer den Snapshot, nicht nur fuer
+	// einzelne Append-Events. Deshalb zuerst die Snapshot-Groesse
+	// waehrend der Serialisierung begrenzt ermitteln: jedes Item
+	// wird einzeln marshalled und verworfen (kein unbegrenzt
+	// wachsender bytes.Buffer), und sobald die Summe die Grenze
+	// ueberschreitet, bricht die Kompaktierung mit Fehler ab --
+	// bevor die temporaere Snapshot-Datei geschrieben, die offene
+	// Log-Datei geschlossen oder der In-Memory-Zustand veraendert
+	// wird. Bisheriges Log und saemtliche Items bleiben dann
+	// unveraendert erhalten (keine stillschweigende Loeschung).
+	var snapshotBytes int64
 	for _, it := range items {
 		raw, err := json.Marshal(event{Type: "add", At: now, Item: it})
 		if err != nil {
 			return err
 		}
-		buf.Write(raw)
-		buf.WriteByte('\n')
+		lineBytes := int64(len(raw)) + 1 // inkl. Newline
+		if lineBytes > q.opts.MaxLogBytes-snapshotBytes {
+			return fmt.Errorf("%w: Snapshot ueberschreitet die Log-Dateigrenze", ErrQueueLogFull)
+		}
+		snapshotBytes += lineBytes
 	}
 	if q.path != "" && q.path != ":memory:" {
 		tmp := q.path + ".tmp"
@@ -721,7 +733,22 @@ func (q *Queue) compactLocked() error {
 			os.Remove(tmp)
 			return err
 		}
-		if _, err := f.Write(buf.Bytes()); err != nil {
+		// Snapshot streamend in die Temp-Datei schreiben; die
+		// Groesse ist oben bereits gegen MaxLogBytes geprueft.
+		w := bufio.NewWriter(f)
+		for _, it := range items {
+			raw, err := json.Marshal(event{Type: "add", At: now, Item: it})
+			if err != nil {
+				return cleanup(err)
+			}
+			if _, err := w.Write(raw); err != nil {
+				return cleanup(err)
+			}
+			if err := w.WriteByte('\n'); err != nil {
+				return cleanup(err)
+			}
+		}
+		if err := w.Flush(); err != nil {
 			return cleanup(err)
 		}
 		if err := f.Sync(); err != nil {
@@ -749,7 +776,7 @@ func (q *Queue) compactLocked() error {
 		}
 		q.file = nf
 	}
-	q.logBytes = int64(buf.Len())
+	q.logBytes = snapshotBytes
 	// In-Memory-Zustand an die kompaktierte Menge angleichen.
 	q.items = make(map[string]*Item)
 	q.byIdem = make(map[string]string)
