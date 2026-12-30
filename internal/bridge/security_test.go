@@ -36,7 +36,7 @@ func TestRoleHappyPaths(t *testing.T) {
 	mustCode(t, code, http.StatusAccepted, "Muse Aufgabe senden")
 
 	code, _, err = oc.Do(ctx, http.MethodPost, "/webhook/opencode",
-		map[string]any{"kind": "result", "text": "Ergebnis"})
+		map[string]any{"kind": "result", "text": "Ergebnis", "session_id": "ses-security-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,12 +337,12 @@ func TestLogsContainNoPromptsAnswersOrSecrets(t *testing.T) {
 		t.Fatalf("Aufgabe: HTTP %d", code)
 	}
 	if code, _, _ := oc.Do(ctx, http.MethodPost, "/webhook/opencode",
-		map[string]any{"kind": "result", "text": answerMark}); code != http.StatusAccepted {
+		map[string]any{"kind": "result", "text": answerMark, "session_id": "ses-security-test"}); code != http.StatusAccepted {
 		t.Fatalf("Ergebnis: HTTP %d", code)
 	}
 	// Auch Fehlerpfade loggen: falsche Rolle + falsches Secret.
 	claude.Do(ctx, http.MethodPost, "/webhook/opencode",
-		map[string]any{"kind": "result", "text": answerMark})
+		map[string]any{"kind": "result", "text": answerMark, "session_id": "ses-security-test"})
 	bad := NewClient(ts.URL, "falsches-secret-mit-32-zeichen-laenge!")
 	bad.Do(ctx, http.MethodPost, "/webhook/orb",
 		map[string]any{"kind": "prompt", "prompt": promptMark})

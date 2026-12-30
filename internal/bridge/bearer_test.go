@@ -51,7 +51,7 @@ func TestBearerHappyAndRoleLimits(t *testing.T) {
 	mustCode(t, code, 202, "bearer orb")
 	// OpenCode-Ergebnis per HMAC, dann bearer claim/ack
 	oc := ocClient(ts)
-	code2, _, _ := oc.Do(t.Context(), "POST", "/webhook/opencode", map[string]any{"kind": "result", "text": "fertig"})
+	code2, _, _ := oc.Do(t.Context(), "POST", "/webhook/opencode", map[string]any{"kind": "result", "text": "fertig", "session_id": "ses-bearer-test"})
 	mustCode(t, code2, 202, "opencode hmac weiter")
 	code, raw := bearerReq(t, ts, "POST", "/queue/claim", auth, `{"direction":"to_orb"}`, nil)
 	mustCode(t, code, 200, "bearer claim")

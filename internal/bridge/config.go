@@ -23,8 +23,13 @@ type Config struct {
 	OpenCodeURL     string // leer = nur Queue, kein Forwarding
 	OpenCodeUser    string
 	OpenCodePass    string
-	MaxBodyBytes    int64
-	MaxQueueItems   int // aktive (pending+claimed+sending) Items
+	// Prompt-Metadata (Agent/Modell) wie in der OpenCode-Weboberflaeche.
+	// Leer = Standardwerte (siehe Validate/OpenCodeClient).
+	OpenCodeDefaultAgent      string
+	OpenCodeDefaultProviderID string
+	OpenCodeDefaultModelID    string
+	MaxBodyBytes              int64
+	MaxQueueItems             int // aktive (pending+claimed+sending) Items
 	// Ressourcenbegrenzung der Queue (Review e05b94b): Gesamtzahl
 	// gespeicherter Items inkl. done/delivered/dead, maximale
 	// Log-Dateigroesse und Aufbewahrung fuer Dead-Letter bzw.
@@ -98,27 +103,30 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 	cfg := &Config{
-		Host:                envOr("BRIDGE_HOST", "127.0.0.1"),
-		Port:                port,
-		ClaudeSecret:        os.Getenv("BRIDGE_MUSE_HMAC_SECRET"),
-		MuseBearerToken:     os.Getenv("BRIDGE_MUSE_BEARER_TOKEN"),
-		OpenCodeSecret:      os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
-		DBPath:              envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
-		OpenCodeURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
-		OpenCodeUser:        envOr("OPENCODE_SERVER_USERNAME", "opencode"),
-		OpenCodePass:        os.Getenv("OPENCODE_SERVER_PASSWORD"),
-		MaxBodyBytes:        int64(maxBody),
-		MaxQueueItems:       maxItems,
-		MaxStoredQueueItems: maxStored,
-		MaxQueueLogBytes:    int64(maxLogBytes),
-		DeadLetterRetention: time.Duration(deadDays) * 24 * time.Hour,
-		DoneRetention:       time.Duration(doneDays) * 24 * time.Hour,
-		NonceDBPath:         strings.TrimSpace(os.Getenv("BRIDGE_NONCE_DB")),
-		MaxAttempts:         maxAttempts,
-		ReplayWindow:        5 * time.Minute,
-		RatePerMinute:       rate,
-		WorkerInterval:      2 * time.Second,
-		OpenCodeWait:        os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
+		Host:                      envOr("BRIDGE_HOST", "127.0.0.1"),
+		Port:                      port,
+		ClaudeSecret:              os.Getenv("BRIDGE_MUSE_HMAC_SECRET"),
+		MuseBearerToken:           os.Getenv("BRIDGE_MUSE_BEARER_TOKEN"),
+		OpenCodeSecret:            os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
+		DBPath:                    envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
+		OpenCodeURL:               strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
+		OpenCodeUser:              envOr("OPENCODE_SERVER_USERNAME", "opencode"),
+		OpenCodePass:              os.Getenv("OPENCODE_SERVER_PASSWORD"),
+		OpenCodeDefaultAgent:      envOr("OPENCODE_DEFAULT_AGENT", DefaultOpenCodeAgent),
+		OpenCodeDefaultProviderID: envOr("OPENCODE_DEFAULT_PROVIDER_ID", DefaultOpenCodeProviderID),
+		OpenCodeDefaultModelID:    envOr("OPENCODE_DEFAULT_MODEL_ID", DefaultOpenCodeModelID),
+		MaxBodyBytes:              int64(maxBody),
+		MaxQueueItems:             maxItems,
+		MaxStoredQueueItems:       maxStored,
+		MaxQueueLogBytes:          int64(maxLogBytes),
+		DeadLetterRetention:       time.Duration(deadDays) * 24 * time.Hour,
+		DoneRetention:             time.Duration(doneDays) * 24 * time.Hour,
+		NonceDBPath:               strings.TrimSpace(os.Getenv("BRIDGE_NONCE_DB")),
+		MaxAttempts:               maxAttempts,
+		ReplayWindow:              5 * time.Minute,
+		RatePerMinute:             rate,
+		WorkerInterval:            2 * time.Second,
+		OpenCodeWait:              os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -182,6 +190,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("BRIDGE_RATE_PER_MINUTE ausserhalb 1..10000: %d", c.RatePerMinute)
 	}
 	if err := ValidateBindHost(c.Host); err != nil {
+		return err
+	}
+	if err := ValidateOpenCodeMetadata(c.OpenCodeDefaultAgent, c.OpenCodeDefaultProviderID, c.OpenCodeDefaultModelID); err != nil {
 		return err
 	}
 	if c.OpenCodeURL != "" {
@@ -283,6 +294,42 @@ func ValidateMuseBearerToken(tok string) error {
 		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_'
 		if !ok {
 			return errors.New("BRIDGE_MUSE_BEARER_TOKEN ungueltiges Format (nur A-Za-z0-9_- , Base64url/Hex ohne Padding)")
+		}
+	}
+	return nil
+}
+
+// Standard-Metadata jedes Prompts (wie OpenCode-Weboberflaeche),
+// per Env ueberschreibbar, niemals hardcodiert im Prompt-Pfad.
+const (
+	DefaultOpenCodeAgent      = "build"
+	DefaultOpenCodeProviderID = "opencode"
+	DefaultOpenCodeModelID    = "muse-ember-1.1-free"
+)
+
+// ValidateOpenCodeMetadata: leere Werte bedeuten Standardwerte
+// (bestehende Konfigurationen ohne die neuen Env-Variablen laufen
+// weiter). Gesetzte Werte muessen einfache Bezeichner sein: kein
+// Whitespace/Steuerzeichen, begrenzte Laenge, damit nichts in den
+// Prompt-Payload eingeschmuggelt werden kann.
+func ValidateOpenCodeMetadata(agent, providerID, modelID string) error {
+	for _, f := range []struct{ name, val string }{
+		{"OPENCODE_DEFAULT_AGENT", agent},
+		{"OPENCODE_DEFAULT_PROVIDER_ID", providerID},
+		{"OPENCODE_DEFAULT_MODEL_ID", modelID},
+	} {
+		if f.val == "" {
+			continue
+		}
+		if len(f.val) > 128 || strings.TrimSpace(f.val) != f.val {
+			return fmt.Errorf("%s ungueltig (max 128 Zeichen, kein Whitespace)", f.name)
+		}
+		for _, r := range f.val {
+			ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+				r == '-' || r == '_' || r == '.' || r == ':' || r == '/'
+			if !ok {
+				return fmt.Errorf("%s ungueltiges Format (nur A-Za-z0-9._:/-)", f.name)
+			}
 		}
 	}
 	return nil

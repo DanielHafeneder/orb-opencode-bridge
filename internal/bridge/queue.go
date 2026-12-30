@@ -43,7 +43,13 @@ var (
 	ErrQueueLogFull = fmt.Errorf("%w: Log-Dateigrenze erreicht", ErrQueueFull)
 	ErrDuplicate    = errors.New("Idempotenz-Schluessel bereits vorhanden")
 	ErrForbidden    = errors.New("Zugriff auf diese Queue-Richtung verboten")
-	ErrStorage      = errors.New("persistenter Queue-Speicher im Fehlerzustand")
+	// ErrReplyForbidden: reply_to gehoert zu keinem beantwortbaren
+	// OpenCode-Auftrag oder Session passt nicht (403).
+	ErrReplyForbidden = errors.New("reply_to gehoert zu keinem OpenCode-Auftrag")
+	// ErrReplyConflict: Auftrag ist zum Einreih-Zeitpunkt nicht
+	// claimed (bzw. done ohne existierende Rueckantwort) (409).
+	ErrReplyConflict = errors.New("reply_to-Auftrag ist nicht geclaimt")
+	ErrStorage       = errors.New("persistenter Queue-Speicher im Fehlerzustand")
 )
 
 // Standardwerte der Ressourcenbegrenzung (Review e05b94b).
@@ -101,6 +107,9 @@ type Item struct {
 	LastError      string          `json:"last_error,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	SessionID      string          `json:"session_id,omitempty"`
+	// ReplyTo: bei Muse-Rueckantworten die ID des to_orb-Auftrags,
+	// dessen Orchestrator-Session fortgesetzt wird (Korrelation).
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // event ist ein Eintrag im append-only Log. Der Zustand wird beim Start
@@ -517,6 +526,13 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.addLocked(direction, kind, payload, idempotencyKey)
+}
+
+// addLocked wie Add, Aufrufer haelt q.mu. So koennen zusammengesetzte
+// Operationen (AddReply) Statuspruefung und Einreihung atomar unter
+// demselben Lock ausfuehren.
+func (q *Queue) addLocked(direction, kind string, payload json.RawMessage, idempotencyKey string) (item *Item, duplicate bool, err error) {
 	if idempotencyKey != "" {
 		if id, ok := q.byIdem[idemKey(direction, idempotencyKey)]; ok {
 			cp := *q.items[id]
@@ -545,8 +561,19 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 			return nil, false, err
 		}
 	}
+	// Session-Korrelation aus dem Payload uebernehmen, damit sie
+	// persistent im Item steht (Claim-Antwort, Recovery, Routing)
+	// und nicht nur im rohen Payload versteckt ist. Ungueltige/
+	// fehlende Felder bleiben leer; Validierung macht der Server.
+	var corr struct {
+		SessionID string `json:"session_id"`
+		ReplyTo   string `json:"reply_to"`
+	}
+	_ = json.Unmarshal(payload, &corr)
 	now := q.now().UTC()
 	it := &Item{
+		SessionID:      corr.SessionID,
+		ReplyTo:        corr.ReplyTo,
 		ID:             newID(),
 		Direction:      direction,
 		Kind:           kind,
@@ -561,6 +588,72 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 	}
 	cp := *q.items[it.ID]
 	return &cp, false, nil
+}
+
+// AddReply reiht eine Muse-Rueckantwort auf einen to_orb-Auftrag
+// atomar ein: Statuspruefung, Session-Pruefung, Duplikaterkennung und
+// Einreihung laufen unter demselben Lock. Ein paralleler Ack oder
+// Claim-Lease-Ablauf kann den Status daher nicht zwischen Pruefung
+// und Einreihung veraendern.
+//   - claimed: genau eine Rueckantwort wird eingereiht; parallele
+//     identische Rueckantworten erhalten duplicate=true.
+//   - done: nur eine bereits existierende Rueckantwort wird als
+//     Duplikat bestaetigt, sonst ErrReplyConflict.
+//   - pending/dead/unknown/sending/delivered: ErrReplyConflict.
+//   - Unbekannte ID, falsche Richtung/Art oder falsche Session:
+//     ErrReplyForbidden.
+//
+// Der Idempotenz-Schluessel wird immer aus replyTo abgeleitet.
+func (q *Queue) AddReply(replyTo, sessionID, kind string, payload json.RawMessage) (item *Item, duplicate bool, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	orig := q.items[replyTo]
+	if orig == nil || orig.Direction != DirToOrb || (orig.Kind != "event" && orig.Kind != "result") {
+		return nil, false, ErrReplyForbidden
+	}
+	origSession := orig.SessionID
+	if origSession == "" {
+		var op struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(orig.Payload, &op) == nil {
+			origSession = op.SessionID
+		}
+	}
+	if origSession == "" || sessionID != origSession {
+		return nil, false, ErrReplyForbidden
+	}
+	// Existierende Rueckantwort ueber den abgeleiteten
+	// Idempotenz-Schluessel und (fuer Altbestaende ohne Schluessel)
+	// ueber ReplyTo erkennen.
+	var existing *Item
+	if id, ok := q.byIdem[idemKey(DirToOpenCode, "reply:"+replyTo)]; ok {
+		existing = q.items[id]
+	}
+	if existing == nil {
+		for _, it := range q.items {
+			if it.Direction == DirToOpenCode && it.ReplyTo == replyTo {
+				existing = it
+				break
+			}
+		}
+	}
+	switch effectiveStatus(orig, q.now()) {
+	case StatusClaimed:
+		if existing != nil {
+			cp := *existing
+			return &cp, true, nil
+		}
+		return q.addLocked(DirToOpenCode, kind, payload, "reply:"+replyTo)
+	case StatusDone:
+		if existing != nil {
+			cp := *existing
+			return &cp, true, nil
+		}
+		return nil, false, ErrReplyConflict
+	default:
+		return nil, false, ErrReplyConflict
+	}
 }
 
 // List gibt Nachrichten gefiltert und aelteste zuerst zurueck.
@@ -714,6 +807,40 @@ func (q *Queue) HasDeliveredSession(sessionID string) bool {
 	defer q.mu.Unlock()
 	for _, it := range q.items {
 		if it.Direction == DirToOpenCode && it.Status == StatusDelivered && it.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// HasKnownSession meldet, ob die Session der Bridge bekannt ist:
+// entweder selbst an OpenCode zugestellt (Muse -> OpenCode) oder von
+// einer OpenCode-Orchestrator-Session per Webhook gemeldet
+// (OpenCode -> Muse, Payload-session_id). Nur solche Sessions darf
+// Muse fortsetzen; fremde/erratene IDs bleiben verboten. Aeltere
+// Items ohne Item.SessionID werden ueber ihr Payload erkannt.
+func (q *Queue) HasKnownSession(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, it := range q.items {
+		sid := it.SessionID
+		if sid == "" {
+			var corr struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(it.Payload, &corr)
+			sid = corr.SessionID
+		}
+		if sid != sessionID {
+			continue
+		}
+		if it.Direction == DirToOrb && (it.Kind == "event" || it.Kind == "result") {
+			return true
+		}
+		if it.Direction == DirToOpenCode && it.Status == StatusDelivered {
 			return true
 		}
 	}

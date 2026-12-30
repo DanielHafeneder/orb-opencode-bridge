@@ -28,7 +28,11 @@ type OpenCodeClient struct {
 	Base     string
 	Username string
 	Password string
-	HTTP     *http.Client
+	// Prompt-Metadata; leer = Standardwerte aus config.go.
+	Agent      string
+	ProviderID string
+	ModelID    string
+	HTTP       *http.Client
 	// Retry-Verhalten; in Tests klein setzbar.
 	MaxRetries  int
 	BackoffBase time.Duration
@@ -39,9 +43,12 @@ type OpenCodeClient struct {
 
 func NewOpenCodeClient(base, username, password string) *OpenCodeClient {
 	return &OpenCodeClient{
-		Base:     strings.TrimRight(base, "/"),
-		Username: username,
-		Password: password,
+		Base:       strings.TrimRight(base, "/"),
+		Username:   username,
+		Password:   password,
+		Agent:      DefaultOpenCodeAgent,
+		ProviderID: DefaultOpenCodeProviderID,
+		ModelID:    DefaultOpenCodeModelID,
 		HTTP: &http.Client{
 			Timeout: 120 * time.Second, // Agenten-Antworten koennen dauern
 			// Keine Redirects auf andere Hosts folgen (SSRF-/Leak-Schutz:
@@ -245,7 +252,13 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 	if sessionID != "" && !sessionPattern.MatchString(sessionID) {
 		return nil, errors.New("Session-ID ungueltig")
 	}
-	if sessionID == "" {
+	// Default-Metadata nur fuer eine neu erzeugte Muse-Session.
+	// Bei expliziter bestehender Session (inkl. Orchestrator-
+	// Rueckantwort) wird metadata komplett weggelassen, damit
+	// vorhandene Session-Einstellungen (Modell/Agent) nicht durch
+	// Defaults ueberschrieben werden.
+	newSession := sessionID == ""
+	if newSession {
 		if idempotencyKey == "" {
 			// Ohne Queue-ID keine deterministische Session-ID: lieber
 			// gar nicht senden als blind eine Session erzeugen.
@@ -276,6 +289,30 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotenc
 	}
 	msgID := ""
 	body := map[string]any{"text": text}
+	if newSession {
+		agent, providerID, modelID := c.Agent, c.ProviderID, c.ModelID
+		if agent == "" {
+			agent = DefaultOpenCodeAgent
+		}
+		if providerID == "" {
+			providerID = DefaultOpenCodeProviderID
+		}
+		if modelID == "" {
+			modelID = DefaultOpenCodeModelID
+		}
+		if err := ValidateOpenCodeMetadata(agent, providerID, modelID); err != nil {
+			return nil, fmt.Errorf("%w: %v", errNotSent, err)
+		}
+		// Metadata exakt wie die funktionierende OpenCode-Weboberflaeche:
+		// agent + model{providerID, modelID} im metadata-Objekt des
+		// Prompt-Bodys. Werte kommen aus der Konfiguration, nie aus dem
+		// Webhook-Payload (kein Einschmuggeln durch Aufrufer). Nur bei
+		// neuer Session, siehe newSession oben.
+		body["metadata"] = map[string]any{
+			"agent": agent,
+			"model": map[string]any{"providerID": providerID, "modelID": modelID},
+		}
+	}
 	if idempotencyKey != "" {
 		msgID = promptMessageID(idempotencyKey)
 		body["id"] = msgID

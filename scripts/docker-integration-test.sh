@@ -260,7 +260,7 @@ echo "Testcontainer identifiziert und gesund auf $BASE_URL: OK"
 # Ergebnis an Muse senden. 202 hier plus spaeterer Claim des Markers
 # aus dem Test-Volume beweist, dass nicht die Produktion antwortet.
 OUT="$(signed_post "$OPENCODE_SECRET" /webhook/opencode \
-  "{\"kind\":\"result\",\"text\":\"$MARKER\"}" "itest-nonce-send-$$-abcdefgh")"
+  "{\"kind\":\"result\",\"text\":\"$MARKER\",\"session_id\":\"ses-itest-orchestrator\"}" "itest-nonce-send-$$-abcdefgh")"
 echo "$OUT" | grep -q '^202' || { echo "FEHLER: OpenCode-HMAC Ergebnis senden an Testcontainer: $OUT" >&2; docker logs "$CONTAINER" >&2; exit 1; }
 echo "OpenCode-HMAC + Queue-Datei erstellt und beschrieben: OK"
 
@@ -291,7 +291,7 @@ echo "$OUT" | grep -q '^401' || { echo "FEHLER: Bearer-Replay nach Neustart nich
 echo "Bearer-Replay nach Neustart abgelehnt: OK"
 # Replay derselben OpenCode-HMAC-Nonce nach Neustart ebenfalls ablehnen.
 OUT="$(signed_post "$OPENCODE_SECRET" /webhook/opencode \
-  "{\"kind\":\"result\",\"text\":\"$MARKER\"}" "itest-nonce-send-$$-abcdefgh")"
+  "{\"kind\":\"result\",\"text\":\"$MARKER\",\"session_id\":\"ses-itest-orchestrator\"}" "itest-nonce-send-$$-abcdefgh")"
 echo "$OUT" | grep -q '^401' || { echo "FEHLER: OpenCode-Replay nach Neustart nicht 401: $OUT" >&2; exit 1; }
 echo "OpenCode-HMAC-Replay nach Neustart abgelehnt: OK"
 # Ack war persistent: to_orb ist leer, Marker kommt nicht erneut.
@@ -300,7 +300,7 @@ echo "$OUT" | grep -q '"item":null' || { echo "FEHLER: Ack nach Neustart nicht p
 echo "Bearer-Ack nach Neustart persistent: OK"
 # Frische Nonces funktionieren nach Neustart weiter (HMAC + Bearer).
 OUT="$(signed_post "$OPENCODE_SECRET" /webhook/opencode \
-  "{\"kind\":\"result\",\"text\":\"$MARKER2\"}" "itest-nonce-send2-$$-abcdefgh")"
+  "{\"kind\":\"result\",\"text\":\"$MARKER2\",\"session_id\":\"ses-itest-orchestrator\"}" "itest-nonce-send2-$$-abcdefgh")"
 echo "$OUT" | grep -q '^202' || { echo "FEHLER: OpenCode-HMAC nach Neustart: $OUT" >&2; docker logs "$CONTAINER" >&2; exit 1; }
 OUT="$(bearer_post /queue/claim '{"direction":"to_orb"}' "itest-bearer-claim3-$$-abcdefgh")"
 echo "$OUT" | grep -q "$MARKER2" || { echo "FEHLER: Marker2 nach Neustart nicht lesbar: $OUT" >&2; exit 1; }
