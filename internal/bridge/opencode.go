@@ -52,14 +52,15 @@ func NewOpenCodeClient(base, username, password string) *OpenCodeClient {
 }
 
 // HTTPError mit Statuscode, damit Retry-Logik 4xx (nicht wiederholen)
-// von 5xx/Netzwerk (wiederholen) unterscheiden kann.
+// von 5xx/Netzwerk (wiederholen) unterscheiden kann. Der Antwort-Body
+// wird bewusst nicht mitgefuehrt/geloggt (koennte Prompt-Inhalte oder
+// interne Details enthalten).
 type HTTPError struct {
 	Status int
-	Body   string
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("OpenCode HTTP %d: %s", e.Status, e.Body)
+	return fmt.Sprintf("OpenCode HTTP %d", e.Status)
 }
 
 func (e *HTTPError) Retryable() bool {
@@ -121,11 +122,7 @@ func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payloa
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet := strings.TrimSpace(string(raw))
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
-		return nil, &HTTPError{Status: resp.StatusCode, Body: snippet}
+		return nil, &HTTPError{Status: resp.StatusCode}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return json.RawMessage("{}"), nil
@@ -151,6 +148,9 @@ type PromptResult struct {
 func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*PromptResult, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("Prompt leer")
+	}
+	if sessionID != "" && !sessionPattern.MatchString(sessionID) {
+		return nil, errors.New("Session-ID ungueltig")
 	}
 	if sessionID == "" {
 		raw, err := c.do(ctx, http.MethodPost, "/session", map[string]any{})

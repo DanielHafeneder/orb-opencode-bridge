@@ -12,19 +12,33 @@ import (
 	"time"
 )
 
-// Signaturschema (bewusst strenger als die alte Python-Version):
+// Signaturschema v2 (rollengetrennt):
 //
 //	X-Timestamp: Unix-Sekunden
 //	X-Nonce:     einmaliger Zufallswert (16-128 Zeichen)
-//	X-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + nonce + "." + body)>
+//	X-Signature: sha256=<hex HMAC-SHA256(secret,
+//	             "v2\n" + METHODE + "\n" + PFAD+QUERY + "\n" +
+//	             timestamp + "\n" + nonce + "\n" + body)>
 //
-// Der Timestamp begrenzt die Gueltigkeit (Replay-Fenster), die Nonce wird
-// serverseitig gemerkt, damit derselbe signierte Request nicht zweimal
-// eingespielt werden kann.
+// Methode und Ziel sind mit-signiert: Eine abgefangene Signatur laesst sich
+// nicht auf einen anderen Endpunkt uebertragen. Jede Rolle (Muse bzw.
+// OpenCode) hat ein eigenes Secret und einen eigenen Verifier; eine gueltige
+// Signatur der falschen Rolle ergibt 403 statt Zugriff. Timestamp begrenzt
+// die Gueltigkeit, Nonces werden pro Rolle gemerkt (Replay-Schutz).
 const (
 	HeaderTimestamp = "X-Timestamp"
 	HeaderNonce     = "X-Nonce"
 	HeaderSignature = "X-Signature"
+)
+
+// Role ist die authentifizierte Rolle eines Requests. Die Rolle ergibt sich
+// ausschliesslich daraus, welches Secret die Signatur verifiziert; sie kann
+// nicht per Header oder Payload behauptet werden.
+type Role string
+
+const (
+	RoleClaude   Role = "claude"
+	RoleOpenCode Role = "opencode"
 )
 
 var (
@@ -35,7 +49,17 @@ var (
 	ErrBadNonce     = errors.New("Nonce ungueltig")
 )
 
-// Sign erzeugt die Signatur fuer einen Request.
+// SignRequest erzeugt die Signatur fuer einen konkreten Request
+// (Methode + Ziel + Timestamp + Nonce + Body).
+func SignRequest(secret, method, target string, timestamp int64, nonce string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "v2\n%s\n%s\n%d\n%s\n", method, target, timestamp, nonce)
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// Sign ist das alte Schema ohne Methode/Ziel. Nur noch fuer Tests der
+// Ablehnung alter Signaturen; Server und Client nutzen SignRequest.
 func Sign(secret string, timestamp int64, nonce string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprintf(mac, "%d.%s.", timestamp, nonce)
@@ -45,6 +69,7 @@ func Sign(secret string, timestamp int64, nonce string, body []byte) string {
 
 // Verifier prueft Signaturen und merkt sich verwendete Nonces.
 type Verifier struct {
+	role   Role
 	secret string
 	window time.Duration
 	now    func() time.Time
@@ -53,11 +78,12 @@ type Verifier struct {
 	nonces map[string]time.Time // nonce -> Ablaufzeit
 }
 
-func NewVerifier(secret string, window time.Duration) *Verifier {
+func NewVerifier(role Role, secret string, window time.Duration) *Verifier {
 	if window <= 0 {
 		window = 5 * time.Minute
 	}
 	return &Verifier{
+		role:   role,
 		secret: secret,
 		window: window,
 		now:    time.Now,
@@ -78,34 +104,60 @@ func validNonce(n string) bool {
 	return true
 }
 
-// Verify prueft Timestamp, Nonce und Signatur. Bei Erfolg wird die Nonce
-// verbraucht. Reihenfolge ist wichtig: erst Signatur (konstante Zeit),
-// dann Replay-Check, damit ein Angreifer ohne Secret keine Nonces
-// "verbrennen" kann.
-func (v *Verifier) Verify(timestampHeader, nonce, signature string, body []byte) error {
+// Check prueft Timestamp, Nonce-Format und Signatur, verbraucht die Nonce
+// aber nicht. Dient dazu, eine gueltige Signatur der falschen Rolle als 403
+// zu erkennen, ohne deren Nonce zu verbrennen.
+func (v *Verifier) Check(method, target, timestampHeader, nonce, signature string, body []byte) error {
+	_, err := v.check(method, target, timestampHeader, nonce, signature, body)
+	return err
+}
+
+func (v *Verifier) check(method, target, timestampHeader, nonce, signature string, body []byte) (time.Time, error) {
 	if v.secret == "" || timestampHeader == "" || nonce == "" || signature == "" {
-		return ErrMissingAuth
+		return time.Time{}, ErrMissingAuth
 	}
 	if !validNonce(nonce) {
-		return ErrBadNonce
+		return time.Time{}, ErrBadNonce
 	}
 	ts, err := strconv.ParseInt(strings.TrimSpace(timestampHeader), 10, 64)
 	if err != nil {
-		return ErrStaleRequest
+		return time.Time{}, ErrStaleRequest
 	}
 	now := v.now()
 	reqTime := time.Unix(ts, 0)
 	if reqTime.Before(now.Add(-v.window)) || reqTime.After(now.Add(v.window)) {
-		return ErrStaleRequest
+		return time.Time{}, ErrStaleRequest
 	}
-	expected := Sign(v.secret, ts, nonce, body)
-	if !hmac.Equal([]byte(expected), []byte(signature)) {
-		return ErrBadSignature
+	// Signatur strikt als sha256=<64 hex> parsen und die MAC-Bytes in
+	// konstanter Zeit vergleichen.
+	hexPart, ok := strings.CutPrefix(signature, "sha256=")
+	if !ok || len(hexPart) != 64 {
+		return time.Time{}, ErrBadSignature
 	}
+	gotMAC, err := hex.DecodeString(hexPart)
+	if err != nil {
+		return time.Time{}, ErrBadSignature
+	}
+	expectedHex := strings.TrimPrefix(SignRequest(v.secret, method, target, ts, nonce, body), "sha256=")
+	expectedMAC, _ := hex.DecodeString(expectedHex)
+	if !hmac.Equal(expectedMAC, gotMAC) {
+		return time.Time{}, ErrBadSignature
+	}
+	return reqTime, nil
+}
 
+// VerifyRequest prueft wie Check und verbraucht bei Erfolg die Nonce.
+// Reihenfolge ist wichtig: erst Signatur (konstante Zeit), dann
+// Replay-Check, damit ein Angreifer ohne Secret keine Nonces
+// "verbrennen" kann.
+func (v *Verifier) VerifyRequest(method, target, timestampHeader, nonce, signature string, body []byte) error {
+	reqTime, err := v.check(method, target, timestampHeader, nonce, signature, body)
+	if err != nil {
+		return err
+	}
+	now := v.now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	// Abgelaufene Nonces aufraeumen, damit die Map nicht unbegrenzt waechst.
 	for n, exp := range v.nonces {
 		if now.After(exp) {
 			delete(v.nonces, n)

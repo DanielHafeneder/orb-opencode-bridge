@@ -10,9 +10,10 @@ FROM scratch
 # CA-Zertifikate fuer https-OpenCode-URLs (falls je noetig)
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /bridge /bridge
-# Im Container auf 0.0.0.0 lauschen; docker-compose publiziert den Port
-# nur auf 127.0.0.1 des Hosts, Zugriff dann via Tailscale Serve.
-ENV BRIDGE_HOST=0.0.0.0 BRIDGE_ALLOW_ANY_BIND=1 BRIDGE_DB=/data/bridge-queue.jsonl
+# Nur Loopback: Compose nutzt Host-Netzwerk, die Bridge lauscht auf
+# 127.0.0.1:8787 des Hosts und erreicht OpenCode auf 127.0.0.1:4096.
+# Tailnet-Zugriff nur via Tailscale Serve (extern 443), kein Funnel.
+ENV BRIDGE_HOST=127.0.0.1 BRIDGE_PORT=8787 BRIDGE_DB=/data/bridge-queue.jsonl
 USER 65534:65534
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s CMD ["/bridge", "healthcheck"]

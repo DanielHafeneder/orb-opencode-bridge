@@ -35,6 +35,7 @@ var (
 	ErrInvalidDir  = errors.New("ungueltige Richtung")
 	ErrQueueFull   = errors.New("Queue voll")
 	ErrDuplicate   = errors.New("Idempotenz-Schluessel bereits vorhanden")
+	ErrForbidden   = errors.New("Zugriff auf diese Queue-Richtung verboten")
 )
 
 // Item ist eine Nachricht in der Queue.
@@ -150,7 +151,7 @@ func (q *Queue) apply(ev event) {
 			cp := *ev.Item
 			q.items[cp.ID] = &cp
 			if cp.IdempotencyKey != "" {
-				q.byIdem[cp.IdempotencyKey] = cp.ID
+				q.byIdem[idemKey(cp.Direction, cp.IdempotencyKey)] = cp.ID
 			}
 		}
 	case "claim":
@@ -212,6 +213,11 @@ func (q *Queue) appendEvent(ev event) error {
 	return nil
 }
 
+// idemKey namespaced Idempotenz-Schluessel pro Richtung, damit ein
+// Schluessel der einen Richtung keine ID der anderen Richtung preisgibt
+// oder deren Zustellung blockiert.
+func idemKey(direction, key string) string { return direction + "\x00" + key }
+
 func newID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -231,7 +237,7 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if idempotencyKey != "" {
-		if id, ok := q.byIdem[idempotencyKey]; ok {
+		if id, ok := q.byIdem[idemKey(direction, idempotencyKey)]; ok {
 			cp := *q.items[id]
 			return &cp, true, nil
 		}
@@ -366,6 +372,57 @@ func (q *Queue) Nack(id, errText string, maxAttempts int) (dead bool, err error)
 	return false, q.appendEvent(event{Type: "nack", At: now, ID: id, Attempts: attempts, Err: errText})
 }
 
+// AckDirection wie Ack, aber nur fuer Nachrichten der angegebenen Richtung.
+// Externe Rollen (Muse) duerfen nur to_orb bestaetigen; eine ID aus
+// to_opencode ergibt ErrForbidden und bleibt unveraendert.
+func (q *Queue) AckDirection(id, direction string) error {
+	q.mu.Lock()
+	it := q.items[id]
+	if it == nil {
+		q.mu.Unlock()
+		return ErrNotFound
+	}
+	if it.Direction != direction {
+		q.mu.Unlock()
+		return ErrForbidden
+	}
+	q.mu.Unlock()
+	return q.Ack(id)
+}
+
+// NackDirection wie Nack, aber nur fuer die angegebene Richtung.
+func (q *Queue) NackDirection(id, direction, errText string, maxAttempts int) (bool, error) {
+	q.mu.Lock()
+	it := q.items[id]
+	if it == nil {
+		q.mu.Unlock()
+		return false, ErrNotFound
+	}
+	if it.Direction != direction {
+		q.mu.Unlock()
+		return false, ErrForbidden
+	}
+	q.mu.Unlock()
+	return q.Nack(id, errText, maxAttempts)
+}
+
+// HasDeliveredSession meldet, ob diese Session-ID von einer bereits an
+// OpenCode zugestellten Bridge-Nachricht stammt. Muse darf nur solche
+// Sessions fortsetzen, keine fremden/erratenen OpenCode-Sessions.
+func (q *Queue) HasDeliveredSession(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, it := range q.items {
+		if it.Direction == DirToOpenCode && it.Status == StatusDelivered && it.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
 // MarkDelivered: an OpenCode zugestellt (mit Session-ID fuer Rueckfragen).
 func (q *Queue) MarkDelivered(id, sessionID string) error {
 	q.mu.Lock()
@@ -466,7 +523,7 @@ func (q *Queue) Compact() error {
 		cp := *it
 		q.items[cp.ID] = &cp
 		if cp.IdempotencyKey != "" {
-			q.byIdem[cp.IdempotencyKey] = cp.ID
+			q.byIdem[idemKey(cp.Direction, cp.IdempotencyKey)] = cp.ID
 		}
 	}
 	return nil

@@ -14,10 +14,10 @@ import (
 // Config aus Umgebungsvariablen. Geheimnisse nur ueber Env/.env auf dem
 // Mini-PC, niemals im Repo.
 type Config struct {
-	Host           string // Standard 127.0.0.1; Tailscale-IP erlaubt
-	Port           int
-	AllowAnyBind   bool // nur im Container (Port wird auf 127.0.0.1 publiziert)
-	HMACSecret     string
+	Host           string // nur Loopback (127.0.0.1/::1/localhost)
+	Port           int    // fest 8787, nur lokal; Tailnet-Zugriff via Tailscale Serve
+	ClaudeSecret   string // HMAC-Secret der Rolle Muse (Orb)
+	OpenCodeSecret string // HMAC-Secret der Rolle OpenCode, muss anders sein
 	DBPath         string
 	OpenCodeURL    string // leer = nur Queue, kein Forwarding
 	OpenCodeUser   string
@@ -74,8 +74,8 @@ func LoadConfig() (*Config, error) {
 	cfg := &Config{
 		Host:           envOr("BRIDGE_HOST", "127.0.0.1"),
 		Port:           port,
-		AllowAnyBind:   os.Getenv("BRIDGE_ALLOW_ANY_BIND") == "1",
-		HMACSecret:     os.Getenv("BRIDGE_HMAC_SECRET"),
+		ClaudeSecret:   os.Getenv("BRIDGE_CLAUDE_HMAC_SECRET"),
+		OpenCodeSecret: os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
 		DBPath:         envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
 		OpenCodeURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
 		OpenCodeUser:   envOr("OPENCODE_SERVER_USERNAME", "opencode"),
@@ -95,35 +95,71 @@ func LoadConfig() (*Config, error) {
 }
 
 func (c *Config) Validate() error {
-	if len(c.HMACSecret) < 32 {
-		return errors.New("BRIDGE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
+	if len(c.ClaudeSecret) < 32 {
+		return errors.New("BRIDGE_CLAUDE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
-	if c.Port < 1 || c.Port > 65535 {
-		return fmt.Errorf("BRIDGE_PORT ungueltig: %d", c.Port)
+	if len(c.OpenCodeSecret) < 32 {
+		return errors.New("BRIDGE_OPENCODE_HMAC_SECRET fehlt oder zu kurz (mind. 32 Zeichen, siehe .env.example)")
 	}
-	if c.MaxBodyBytes < 1024 || c.MaxBodyBytes > 16*1024*1024 {
-		return fmt.Errorf("BRIDGE_MAX_BODY_BYTES ausserhalb 1KiB..16MiB: %d", c.MaxBodyBytes)
+	if c.ClaudeSecret == c.OpenCodeSecret {
+		return errors.New("BRIDGE_CLAUDE_HMAC_SECRET und BRIDGE_OPENCODE_HMAC_SECRET muessen verschieden sein (Rollentrennung)")
 	}
-	if err := ValidateBindHost(c.Host, c.AllowAnyBind); err != nil {
+	if c.Port != 8787 {
+		return fmt.Errorf("BRIDGE_PORT muss 8787 sein (lokaler Bridge-Port, Tailnet extern 443 via Tailscale Serve): %d", c.Port)
+	}
+	if c.MaxBodyBytes < 1024 || c.MaxBodyBytes > 256*1024 {
+		return fmt.Errorf("BRIDGE_MAX_BODY_BYTES ausserhalb 1KiB..256KiB: %d", c.MaxBodyBytes)
+	}
+	if c.MaxQueueItems < 1 || c.MaxQueueItems > 100000 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_ITEMS ausserhalb 1..100000: %d", c.MaxQueueItems)
+	}
+	if c.MaxAttempts < 1 || c.MaxAttempts > 20 {
+		return fmt.Errorf("BRIDGE_MAX_ATTEMPTS ausserhalb 1..20: %d", c.MaxAttempts)
+	}
+	if c.RatePerMinute < 1 || c.RatePerMinute > 10000 {
+		return fmt.Errorf("BRIDGE_RATE_PER_MINUTE ausserhalb 1..10000: %d", c.RatePerMinute)
+	}
+	if err := ValidateBindHost(c.Host); err != nil {
 		return err
 	}
 	if c.OpenCodeURL != "" {
-		u, err := url.Parse(c.OpenCodeURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("OPENCODE_URL ungueltig: %q", c.OpenCodeURL)
-		}
-		if u.User != nil {
-			return errors.New("OPENCODE_URL darf keine Zugangsdaten enthalten (Passwort nur ueber OPENCODE_SERVER_PASSWORD)")
+		if err := ValidateOpenCodeURL(c.OpenCodeURL); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// ValidateBindHost: Bridge darf nur auf Loopback oder Tailscale-Adressen
-// (CGNAT 100.64.0.0/10 bzw. Tailscale-IPv6 fd7a:115c:a1e0::/48) lauschen.
-// 0.0.0.0 nur mit ausdruecklichem BRIDGE_ALLOW_ANY_BIND=1 (Docker-Container,
-// dessen Port nur auf 127.0.0.1 des Hosts publiziert wird).
-func ValidateBindHost(host string, allowAny bool) error {
+// ValidateOpenCodeURL: OpenCode darf ausschliesslich lokal auf
+// 127.0.0.1:4096 (bzw. ::1/localhost:4096) angesprochen werden. Kein
+// anderer Host, kein anderer Port, kein Pfad/Query/Userinfo. So kann die
+// Bridge nicht als SSRF-Proxy auf andere Dienste des Hosts zeigen.
+func ValidateOpenCodeURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return fmt.Errorf("OPENCODE_URL ungueltig: %q (erwartet http://127.0.0.1:4096)", raw)
+	}
+	if u.User != nil {
+		return errors.New("OPENCODE_URL darf keine Zugangsdaten enthalten (Passwort nur ueber OPENCODE_SERVER_PASSWORD)")
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("OPENCODE_URL darf keinen Pfad/Query/Fragment enthalten")
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return fmt.Errorf("OPENCODE_URL Host muss Loopback sein (127.0.0.1/::1/localhost), nicht %q", host)
+	}
+	if u.Port() != "4096" {
+		return fmt.Errorf("OPENCODE_URL Port muss 4096 sein, nicht %q", u.Port())
+	}
+	return nil
+}
+
+// ValidateBindHost: Die Bridge lauscht ausschliesslich auf Loopback.
+// Tailnet-Zugriff entsteht nur ueber Tailscale Serve (extern HTTPS 443,
+// intern Proxy auf 127.0.0.1:8787), niemals direkt auf einer LAN-,
+// Tailscale- oder 0.0.0.0-Adresse und niemals per Funnel.
+func ValidateBindHost(host string) error {
 	if host == "localhost" {
 		return nil
 	}
@@ -134,25 +170,7 @@ func ValidateBindHost(host string, allowAny bool) error {
 	if ip.IsLoopback() {
 		return nil
 	}
-	if ip.IsUnspecified() {
-		if allowAny {
-			return nil
-		}
-		return errors.New("BRIDGE_HOST=0.0.0.0 verboten (nur localhost/Tailscale; im Container BRIDGE_ALLOW_ANY_BIND=1 setzen)")
-	}
-	if isTailscaleIP(ip) {
-		return nil
-	}
-	return fmt.Errorf("BRIDGE_HOST %s ist weder Loopback noch Tailscale-IP", host)
-}
-
-func isTailscaleIP(ip net.IP) bool {
-	if ip4 := ip.To4(); ip4 != nil {
-		// 100.64.0.0/10
-		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
-	}
-	// fd7a:115c:a1e0::/48
-	return len(ip) == net.IPv6len && ip[0] == 0xfd && ip[1] == 0x7a && ip[2] == 0x11 && ip[3] == 0x5c && ip[4] == 0xa1 && ip[5] == 0xe0
+	return fmt.Errorf("BRIDGE_HOST %s ist kein Loopback (nur 127.0.0.1/::1/localhost; Tailnet via Tailscale Serve)", host)
 }
 
 func (c *Config) Addr() string {

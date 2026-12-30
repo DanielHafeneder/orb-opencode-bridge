@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,23 +17,27 @@ import (
 
 // Server ist die HTTP-Schicht der Bridge.
 //
-// Endpunkte (alle ausser /health HMAC-signiert, siehe auth.go):
+// Rollenbasierte Berechtigungen (getrennte HMAC-Secrets, siehe auth.go):
 //
-//	GET  /health              Lebenszeichen, keine Details
-//	POST /webhook/orb         Orb -> OpenCode: {"prompt":"...","session_id":"?","kind":"prompt"}
-//	POST /webhook/opencode    OpenCode -> Orb: {"kind":"event","text":"..."}
-//	GET  /queue?direction=to_orb&status=pending&limit=50
-//	POST /queue/claim         {"direction":"to_orb","lease_seconds":120}
-//	POST /queue/ack           {"id":"..."}
-//	POST /queue/nack          {"id":"...","error":"..."}
-//	GET  /metrics             Zaehler + Queue-Stand (signiert)
+//	GET  /health              offen, keine Details
+//	POST /webhook/orb         NUR Muse: Aufgabe an OpenCode
+//	POST /webhook/opencode    NUR OpenCode: Ergebnis/Ereignis an Muse
+//	POST /queue/claim         NUR Muse, NUR direction=to_orb
+//	POST /queue/ack           NUR Muse, NUR Nachrichten aus to_orb
+//	POST /queue/nack          NUR Muse, NUR Nachrichten aus to_orb
+//
+// Es gibt bewusst KEINE Queue-Liste, KEINE Metrics und keine sonstige
+// Verwaltungsroute ueber HTTP. Muse kann to_opencode weder lesen noch
+// manipulieren, OpenCode kann keine Aufgaben einreichen und nichts claimen.
+// Keine Route fuehrt Shell-Befehle aus oder greift auf das Host-Dateisystem
+// zu; OpenCode wird nur ueber dessen HTTP-API auf 127.0.0.1:4096 angesprochen.
 type Server struct {
-	cfg      *Config
-	queue    *Queue
-	verifier *Verifier
-	client   *OpenCodeClient // nil = kein Forwarding, nur Queue
-	log      *slog.Logger
-	limiter  *rateLimiter
+	cfg       *Config
+	queue     *Queue
+	verifiers map[Role]*Verifier
+	client    *OpenCodeClient // nil = kein Forwarding, nur Queue
+	log       *slog.Logger
+	limiter   *rateLimiter
 
 	requests   atomic.Int64
 	rejected   atomic.Int64
@@ -48,25 +51,27 @@ func NewServer(cfg *Config, q *Queue, client *OpenCodeClient, log *slog.Logger) 
 		log = slog.Default()
 	}
 	return &Server{
-		cfg:      cfg,
-		queue:    q,
-		verifier: NewVerifier(cfg.HMACSecret, cfg.ReplayWindow),
-		client:   client,
-		log:      log,
-		limiter:  newRateLimiter(cfg.RatePerMinute),
+		cfg:   cfg,
+		queue: q,
+		verifiers: map[Role]*Verifier{
+			RoleClaude:   NewVerifier(RoleClaude, cfg.ClaudeSecret, cfg.ReplayWindow),
+			RoleOpenCode: NewVerifier(RoleOpenCode, cfg.OpenCodeSecret, cfg.ReplayWindow),
+		},
+		client:  client,
+		log:     log,
+		limiter: newRateLimiter(cfg.RatePerMinute),
 	}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
-	mux.HandleFunc("POST /webhook/orb", s.auth(s.handleOrbWebhook))
-	mux.HandleFunc("POST /webhook/opencode", s.auth(s.handleOpenCodeWebhook))
-	mux.HandleFunc("GET /queue", s.auth(s.handleQueueList))
-	mux.HandleFunc("POST /queue/claim", s.auth(s.handleQueueClaim))
-	mux.HandleFunc("POST /queue/ack", s.auth(s.handleQueueAck))
-	mux.HandleFunc("POST /queue/nack", s.auth(s.handleQueueNack))
-	mux.HandleFunc("GET /metrics", s.auth(s.handleMetrics))
+	mux.HandleFunc("POST /webhook/orb", s.auth(RoleClaude, s.handleOrbWebhook))
+	mux.HandleFunc("POST /webhook/opencode", s.auth(RoleOpenCode, s.handleOpenCodeWebhook))
+	mux.HandleFunc("POST /queue/claim", s.auth(RoleClaude, s.handleQueueClaim))
+	mux.HandleFunc("POST /queue/ack", s.auth(RoleClaude, s.handleQueueAck))
+	mux.HandleFunc("POST /queue/nack", s.auth(RoleClaude, s.handleQueueNack))
+	// /queue (Liste) und /metrics existieren absichtlich nicht (404).
 	return s.middleware(mux)
 }
 
@@ -75,7 +80,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		s.requests.Add(1)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Path != "/health" && !s.limiter.allow(clientIP(r)) {
+		if !s.limiter.allow(clientIP(r)) {
 			s.rejected.Add(1)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "zu viele Requests"})
 			return
@@ -92,30 +97,49 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// auth liest den Body (begrenzt), prueft die HMAC-Signatur und reicht den
-// Body an den Handler weiter. GET-Requests signieren den leeren Body.
+// auth liest den Body (begrenzt), prueft die HMAC-Signatur der geforderten
+// Rolle (Methode+Ziel mit-signiert) und reicht den Body weiter. Eine
+// gueltige Signatur der anderen Rolle ergibt 403 (erkannt, aber verboten),
+// alles andere 401. Query-Parameter sind auf allen geschuetzten Routen
+// verboten, damit nichts ueber alternative Parameter umgangen wird.
 type authedHandler func(w http.ResponseWriter, r *http.Request, body []byte)
 
-func (s *Server) auth(next authedHandler) http.HandlerFunc {
+func (s *Server) auth(role Role, next authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body []byte
-		if r.Method != http.MethodGet {
-			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
-			if err != nil {
-				s.rejected.Add(1)
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Body zu gross"})
-				return
-			}
-			body = raw
-		}
-		err := s.verifier.Verify(r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderNonce), r.Header.Get(HeaderSignature), body)
-		if err != nil {
+		if r.URL.RawQuery != "" {
 			s.rejected.Add(1)
-			s.log.Warn("auth abgelehnt", "path", r.URL.Path, "ip", clientIP(r), "err", err.Error())
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Query-Parameter nicht erlaubt"})
 			return
 		}
-		next(w, r, body)
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" && !strings.HasPrefix(ct, "application/json;") {
+			s.rejected.Add(1)
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Content-Type muss application/json sein"})
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.MaxBodyBytes))
+		if err != nil {
+			s.rejected.Add(1)
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Body zu gross"})
+			return
+		}
+		ts, nonce, sig := r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderNonce), r.Header.Get(HeaderSignature)
+		target := r.URL.RequestURI()
+		if err := s.verifiers[role].VerifyRequest(r.Method, target, ts, nonce, sig, raw); err != nil {
+			s.rejected.Add(1)
+			// Gueltige Signatur der falschen Rolle? Dann 403 statt 401,
+			// ohne deren Nonce zu verbrauchen (Check statt Verify).
+			for other, v := range s.verifiers {
+				if other != role && v.Check(r.Method, target, ts, nonce, sig, raw) == nil {
+					s.log.Warn("falsche Rolle abgelehnt", "path", r.URL.Path, "ip", clientIP(r), "rolle", string(other))
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "Rolle darf diese Route nicht verwenden"})
+					return
+				}
+			}
+			s.log.Warn("auth abgelehnt", "path", r.URL.Path, "ip", clientIP(r), "err", err.Error())
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentifizierung fehlgeschlagen"})
+			return
+		}
+		next(w, r, raw)
 	}
 }
 
@@ -134,10 +158,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "orb-opencode-bridge"})
 }
 
-var kindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+var (
+	kindPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	sessionPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	idemPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,200}$`)
+)
 
-// payload ist die gemeinsame Form beider Webhooks. Unbekannte Felder
-// bleiben im gespeicherten Payload erhalten (Roh-JSON wird abgelegt).
+// payload ist die einzige erlaubte Form beider Webhooks. Unbekannte Felder
+// werden abgelehnt (kein Einschmuggeln von direction/tools/model/agent o.ae.);
+// der Worker liest ohnehin nur prompt/session_id.
 type payload struct {
 	Kind           string `json:"kind"`
 	Prompt         string `json:"prompt"`
@@ -146,25 +175,37 @@ type payload struct {
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
-func parsePayload(body []byte) (*payload, error) {
+func decodeStrict(body []byte, v any) error {
 	if len(body) == 0 {
-		return nil, errors.New("leerer Body")
+		return errors.New("leerer Body")
 	}
-	var p payload
 	dec := json.NewDecoder(strings.NewReader(string(body)))
-	if err := dec.Decode(&p); err != nil {
-		return nil, errors.New("Body ist kein gueltiges JSON-Objekt")
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return errors.New("Body ist kein gueltiges JSON-Objekt mit erlaubten Feldern")
 	}
-	// Muss ein Objekt sein, kein Array/Skalar.
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, errors.New("Body muss ein JSON-Objekt sein")
+	if dec.More() {
+		return errors.New("nur ein JSON-Objekt erlaubt")
+	}
+	return nil
+}
+
+func parsePayload(body []byte) (*payload, error) {
+	var p payload
+	if err := decodeStrict(body, &p); err != nil {
+		return nil, err
 	}
 	if p.Kind != "" && !kindPattern.MatchString(p.Kind) {
 		return nil, errors.New("kind ungueltig (a-z, 0-9, -, _, max 64)")
 	}
-	if len(p.IdempotencyKey) > 200 {
-		return nil, errors.New("idempotency_key zu lang")
+	if p.SessionID != "" && !sessionPattern.MatchString(p.SessionID) {
+		return nil, errors.New("session_id ungueltig")
+	}
+	if p.IdempotencyKey != "" && !idemPattern.MatchString(p.IdempotencyKey) {
+		return nil, errors.New("idempotency_key ungueltig (max 200, A-Za-z0-9._:-)")
+	}
+	if len(p.Prompt) > 100000 || len(p.Text) > 100000 {
+		return nil, errors.New("prompt/text zu lang")
 	}
 	return &p, nil
 }
@@ -183,8 +224,18 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 	if kind == "" {
 		kind = "prompt"
 	}
-	if kind == "prompt" && strings.TrimSpace(p.Prompt) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prompt fehlt"})
+	if kind != "prompt" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind muss prompt sein"})
+		return
+	}
+	if strings.TrimSpace(p.Prompt) == "" || p.Text != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prompt fehlt oder text nicht erlaubt"})
+		return
+	}
+	// Nur Sessions fortsetzen, die diese Bridge selbst angelegt/zuge-
+	// stellt hat; keine fremden oder erratenen OpenCode-Sessions.
+	if p.SessionID != "" && !s.queue.HasDeliveredSession(p.SessionID) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id gehoert zu keiner Bridge-Aufgabe"})
 		return
 	}
 	item, dup, err := s.queue.Add(DirToOpenCode, kind, json.RawMessage(body), p.IdempotencyKey)
@@ -196,9 +247,9 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 		s.enqueued.Add(1)
 	}
 	resp := map[string]any{"queued": item.ID, "direction": DirToOpenCode, "duplicate": dup}
-	if s.cfg.OpenCodeWait && s.client != nil && kind == "prompt" && !dup {
+	if s.cfg.OpenCodeWait && s.client != nil && !dup {
 		if err := s.deliver(r.Context(), item); err != nil {
-			resp["opencode_error"] = err.Error()
+			resp["opencode_error"] = "Zustellung fehlgeschlagen"
 			resp["note"] = "bleibt in der Queue, Worker versucht es erneut"
 		} else {
 			done, _ := s.queue.Get(item.ID)
@@ -221,6 +272,16 @@ func (s *Server) handleOpenCodeWebhook(w http.ResponseWriter, r *http.Request, b
 	if kind == "" {
 		kind = "event"
 	}
+	// Extern nur event/result; opencode_result ist der internen
+	// Ergebnis-Rueckmeldung der Bridge vorbehalten und nicht faelschbar.
+	if kind != "event" && kind != "result" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "kind muss event oder result sein"})
+		return
+	}
+	if strings.TrimSpace(p.Text) == "" || p.Prompt != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "text fehlt oder prompt nicht erlaubt"})
+		return
+	}
 	item, dup, err := s.queue.Add(DirToOrb, kind, json.RawMessage(body), p.IdempotencyKey)
 	if err != nil {
 		s.queueError(w, err)
@@ -242,29 +303,6 @@ func (s *Server) queueError(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Queue-Fehler"})
 }
 
-func (s *Server) handleQueueList(w http.ResponseWriter, r *http.Request, _ []byte) {
-	q := r.URL.Query()
-	direction := q.Get("direction")
-	if direction != "" && direction != DirToOrb && direction != DirToOpenCode {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "direction muss to_orb oder to_opencode sein"})
-		return
-	}
-	limit := 50
-	if v := q.Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 500 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "limit 1..500"})
-			return
-		}
-		limit = n
-	}
-	items := s.queue.List(direction, q.Get("status"), limit)
-	if items == nil {
-		items = []*Item{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-}
-
 type claimRequest struct {
 	Direction    string `json:"direction"`
 	LeaseSeconds int    `json:"lease_seconds"`
@@ -272,8 +310,19 @@ type claimRequest struct {
 
 func (s *Server) handleQueueClaim(w http.ResponseWriter, r *http.Request, body []byte) {
 	var req claimRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.Direction == "" {
+	if err := decodeStrict(body, &req); err != nil || req.Direction == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": `{"direction":"to_orb"} erwartet`})
+		return
+	}
+	// Muse darf ausschliesslich to_orb claimen. to_opencode ist 403,
+	// alles andere 400; beides ohne Queue-Zugriff.
+	if req.Direction == DirToOpenCode {
+		s.rejected.Add(1)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Muse darf to_opencode nicht lesen"})
+		return
+	}
+	if req.Direction != DirToOrb {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "direction muss to_orb sein"})
 		return
 	}
 	lease := time.Duration(req.LeaseSeconds) * time.Second
@@ -281,9 +330,9 @@ func (s *Server) handleQueueClaim(w http.ResponseWriter, r *http.Request, body [
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lease_seconds 0..3600"})
 		return
 	}
-	item, err := s.queue.Claim(req.Direction, lease)
+	item, err := s.queue.Claim(DirToOrb, lease)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Claim fehlgeschlagen"})
 		return
 	}
 	if item == nil {
@@ -300,48 +349,60 @@ type idRequest struct {
 
 func (s *Server) handleQueueAck(w http.ResponseWriter, r *http.Request, body []byte) {
 	var req idRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.ID == "" {
+	if err := decodeStrict(body, &req); err != nil || req.ID == "" || req.Error != "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": `{"id":"..."} erwartet`})
 		return
 	}
-	if err := s.queue.Ack(req.ID); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+	// Nur to_orb; eine to_opencode-ID ergibt 403 und bleibt unveraendert.
+	if err := s.queue.AckDirection(req.ID, DirToOrb); err != nil {
+		if errors.Is(err, ErrForbidden) {
+			s.rejected.Add(1)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Muse darf nur to_orb bestaetigen"})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Nachricht nicht gefunden"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func sanitizeErrorText(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, v)
+	if len(v) > 500 {
+		v = v[:500]
+	}
+	return v
+}
+
 func (s *Server) handleQueueNack(w http.ResponseWriter, r *http.Request, body []byte) {
 	var req idRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.ID == "" {
+	if err := decodeStrict(body, &req); err != nil || req.ID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": `{"id":"...","error":"..."} erwartet`})
 		return
 	}
-	dead, err := s.queue.Nack(req.ID, req.Error, s.cfg.MaxAttempts)
+	dead, err := s.queue.NackDirection(req.ID, DirToOrb, sanitizeErrorText(req.Error), s.cfg.MaxAttempts)
+	if errors.Is(err, ErrForbidden) {
+		s.rejected.Add(1)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Muse darf nur to_orb zurueckstellen"})
+		return
+	}
 	if errors.Is(err, ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Nachricht nicht gefunden"})
 		return
 	}
 	if err != nil && !dead {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Nachricht bereits erledigt"})
 		return
 	}
 	if dead {
 		s.deadLetter.Add(1)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dead": dead})
-}
-
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, _ []byte) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"requests":    s.requests.Load(),
-		"rejected":    s.rejected.Load(),
-		"enqueued":    s.enqueued.Load(),
-		"delivered":   s.delivered.Load(),
-		"dead_letter": s.deadLetter.Load(),
-		"queue":       s.queue.Counts(),
-		"nonces":      s.verifier.NonceCount(),
-	})
 }
 
 // deliver stellt eine to_opencode-Nachricht an OpenCode zu.
@@ -410,7 +471,7 @@ func (s *Server) workerTick(ctx context.Context) {
 		}
 		if err := s.deliver(ctx, item); err != nil {
 			s.log.Warn("Zustellung fehlgeschlagen", "id", item.ID, "attempts", item.Attempts+1, "err", err.Error())
-			dead, _ := s.queue.Nack(item.ID, err.Error(), s.cfg.MaxAttempts)
+			dead, _ := s.queue.Nack(item.ID, "Zustellung fehlgeschlagen", s.cfg.MaxAttempts)
 			if dead {
 				s.deadLetter.Add(1)
 				s.log.Error("Nachricht dead-lettered", "id", item.ID)

@@ -38,12 +38,16 @@ func main() {
 		// Orb -> OpenCode: bridge send-opencode "Prompt"
 		err = cliSend(bridge.DirToOpenCode, strings.Join(os.Args[2:], " "))
 	case "poll":
-		// bridge poll to_orb|to_opencode
+		// bridge poll [to_orb] -- Muse darf nur to_orb abholen.
 		dir := bridge.DirToOrb
 		if len(os.Args) > 2 {
 			dir = os.Args[2]
 		}
-		err = cliPoll(dir)
+		if dir != bridge.DirToOrb {
+			err = errors.New("poll ist nur fuer to_orb erlaubt")
+		} else {
+			err = cliPoll(dir)
+		}
 	case "ack":
 		if len(os.Args) < 3 {
 			err = errors.New("Verwendung: bridge ack <id>")
@@ -124,14 +128,22 @@ func serve(log *slog.Logger) error {
 	}
 }
 
-func bridgeClientFromEnv() (*bridge.Client, error) {
+// bridgeClientFromEnv liest das Secret der jeweiligen Rolle. Muse-CLI
+// (send-opencode/poll/ack) nutzt BRIDGE_CLAUDE_HMAC_SECRET, die
+// OpenCode-Seite (send-orb) BRIDGE_OPENCODE_HMAC_SECRET. Kein gemeinsames
+// Secret mehr.
+func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
 	base := strings.TrimRight(os.Getenv("BRIDGE_URL"), "/")
 	if base == "" {
 		base = "http://127.0.0.1:8787"
 	}
-	secret := os.Getenv("BRIDGE_HMAC_SECRET")
+	varName := "BRIDGE_CLAUDE_HMAC_SECRET"
+	if role == bridge.RoleOpenCode {
+		varName = "BRIDGE_OPENCODE_HMAC_SECRET"
+	}
+	secret := os.Getenv(varName)
 	if len(secret) < 32 {
-		return nil, errors.New("BRIDGE_HMAC_SECRET fehlt/zu kurz")
+		return nil, errors.New(varName + " fehlt/zu kurz")
 	}
 	return bridge.NewClient(base, secret), nil
 }
@@ -148,7 +160,11 @@ func cliSend(direction, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("Text/Prompt fehlt")
 	}
-	c, err := bridgeClientFromEnv()
+	role := bridge.RoleOpenCode
+	if direction == bridge.DirToOpenCode {
+		role = bridge.RoleClaude
+	}
+	c, err := bridgeClientFromEnv(role)
 	if err != nil {
 		return err
 	}
@@ -168,7 +184,7 @@ func cliSend(direction, text string) error {
 }
 
 func cliPoll(direction string) error {
-	c, err := bridgeClientFromEnv()
+	c, err := bridgeClientFromEnv(bridge.RoleClaude)
 	if err != nil {
 		return err
 	}
@@ -180,7 +196,7 @@ func cliPoll(direction string) error {
 }
 
 func cliAck(id string) error {
-	c, err := bridgeClientFromEnv()
+	c, err := bridgeClientFromEnv(bridge.RoleClaude)
 	if err != nil {
 		return err
 	}
@@ -191,6 +207,8 @@ func cliAck(id string) error {
 	return printResult(code, raw)
 }
 
+// cliCompact ist eine rein lokale Host-Verwaltung (direkter DB-Zugriff),
+// keine HTTP-Route und fuer Muse ueber das Netz nicht erreichbar.
 func cliCompact() error {
 	cfg, err := bridge.LoadConfig()
 	if err != nil {
