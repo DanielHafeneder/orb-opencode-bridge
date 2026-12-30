@@ -45,7 +45,12 @@ func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 		w.Write([]byte(`{"healthy":true}`))
 	})
 	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":{"id":"sess-1"}}`))
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
 	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -58,7 +63,7 @@ func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
 	})
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"completed"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + lastID + `","type":"user"}]}`))
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + lastID + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -139,7 +144,7 @@ func TestOrbToOpenCodeWorkerDelivery(t *testing.T) {
 		t.Fatalf("Prompt kam nicht bei OpenCode an: %v", *prompts)
 	}
 	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
-	if len(delivered) != 1 || delivered[0].SessionID != "sess-1" {
+	if len(delivered) != 1 || !strings.HasPrefix(delivered[0].SessionID, "ses_") || len(delivered[0].SessionID) != 30 {
 		t.Fatalf("nicht als delivered markiert: %+v", delivered)
 	}
 	// Ergebnis-Feedback liegt fuer Orb bereit.

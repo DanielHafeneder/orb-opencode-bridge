@@ -231,7 +231,12 @@ func TestPromptLostResponseNotRetriedUnknown(t *testing.T) {
 	var msgCalls atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":{"id":"sess-1"}}`))
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
 	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		msgCalls.Add(1) // Prompt verarbeitet...
@@ -279,7 +284,14 @@ func TestPrompt5xxNotRetriedUnknownAnd4xxDefinite(t *testing.T) {
 func TestWorkerUnknownNoRedelivery(t *testing.T) {
 	var msgCalls atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"data":{"id":"sess-1"}}`)) })
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		msgCalls.Add(1)
 		conn, _, _ := w.(http.Hijacker).Hijack()
@@ -319,7 +331,14 @@ func countingOpenCode(t *testing.T, loseResponse bool) (*httptest.Server, *atomi
 	var calls atomic.Int32
 	var lastID atomic.Value
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"data":{"id":"sess-1"}}`)) })
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if loseResponse {
@@ -337,7 +356,7 @@ func countingOpenCode(t *testing.T, loseResponse bool) (*httptest.Server, *atomi
 	})
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastID.Load().(string)
-		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"completed"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + id + `","type":"user"}]}`))
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + id + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)

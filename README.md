@@ -83,6 +83,20 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Die Prompt-ID ist deterministisch aus der Queue-ID abgeleitet
   (Idempotenz), POSTs werden trotzdem nie blind wiederholt; Timeout
   oder Fehler nach Annahme = `unknown`, manuelle Klärung.
+  Auch die Session-ID beim Anlegen ist deterministisch aus der
+  Queue-ID abgeleitet (`ses_` + 12 Hex + 14 Base62, wird als `id`
+  mitgesendet): eine bereits vorhandene Session mit dieser ID gibt
+  OpenCode unverändert zurück, ein unklarer Create-Ausgang wird
+  `unknown` statt blind eine zweite Session zu erzeugen.
+  Fertig ist ein Turn nur mit Idle-Marker nach unserer
+  User-Nachricht und `outcome=succeeded`; `failed`/`interrupted`
+  sind Fehler ohne erneuten Prompt-POST, jeder andere Outcome-Wert
+  und ein Turn ohne Idle-Abschluss werden `unknown`, Teilantworten
+  werden nie zurückgegeben. Fehlt unsere User-Nachricht in den
+  neuesten 100 Nachrichten, lädt die Bridge begrenzt ältere Seiten
+  über `cursor.next` nach (max. 10 Seiten pro Poll, ohne `order`);
+  wird sie nicht gefunden, wird kein Ergebnis geraten, sondern bis
+  zum Poll-Timeout gewartet und dann `unknown` gemeldet.
   Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
   Ist `OPENCODE_URL` gesetzt, ist das Passwort Pflicht: fehlend/leer
   verweigert den Start, und der Client sendet niemals ohne Basic Auth.
