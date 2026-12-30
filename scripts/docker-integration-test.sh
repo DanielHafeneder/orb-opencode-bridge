@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 IMAGE="orb-opencode-bridge:integration-test"
 VOLUME="bridge-itest-$$"
 CONTAINER="bridge-itest-$$"
-CLAUDE_SECRET="claude-itest-secret-mindestens-32-zeichen!!"
+MUSE_SECRET="claude-itest-secret-mindestens-32-zeichen!!"
 OPENCODE_SECRET="opencode-itest-secret-mindestens-32-zeich!"
 MARKER="itest-marker-$$"
 
@@ -43,7 +43,7 @@ run_bridge() {
     --security-opt no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
     -v "$VOLUME:/data" \
-    -e BRIDGE_MUSE_HMAC_SECRET="$CLAUDE_SECRET" \
+    -e BRIDGE_MUSE_HMAC_SECRET="$MUSE_SECRET" \
     -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
     -e OPENCODE_URL= \
     "$IMAGE" >/dev/null
@@ -96,7 +96,7 @@ if signed_post "$OPENCODE_SECRET" /webhook/opencode \
   echo "FEHLER: Replay nach Neustart akzeptiert" >&2; exit 1
 fi
 echo "Replay nach Neustart abgelehnt: OK"
-OUT="$(signed_post "$CLAUDE_SECRET" /queue/claim \
+OUT="$(signed_post "$MUSE_SECRET" /queue/claim \
   '{"direction":"to_orb"}' "itest-nonce-claim-$$-abcdefgh")"
 echo "$OUT" | grep -q "$MARKER" || { echo "FEHLER: Marker nach Neustart nicht lesbar: $OUT" >&2; exit 1; }
 echo "Nach Neustart wieder gelesen: OK"
@@ -106,7 +106,7 @@ docker rm -f "$CONTAINER" >/dev/null
 docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
   -v "$VOLUME:/data" \
-  -e BRIDGE_MUSE_HMAC_SECRET="$CLAUDE_SECRET" \
+  -e BRIDGE_MUSE_HMAC_SECRET="$MUSE_SECRET" \
   -e BRIDGE_OPENCODE_HMAC_SECRET="$OPENCODE_SECRET" \
   -e OPENCODE_URL= \
   --entrypoint /bridge "$IMAGE" compact
