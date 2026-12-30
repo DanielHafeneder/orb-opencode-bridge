@@ -273,6 +273,87 @@ export BRIDGE_OPENCODE_HMAC_SECRET='...'
 `BRIDGE_URL` Standard `http://127.0.0.1:8787`, von der Muse-Seite die
 Tailscale-Serve-URL `https://<maschine>.<tailnet>.ts.net` (Port 443).
 
+## OpenCode-Plugin: OpenCode → Muse
+
+Die Gegenrichtung (OpenCode beauftragt Muse und bekommt die Antwort als
+neuen Turn in derselben Session) läuft als OpenCode-V2-Plugin **im
+OpenCode-Prozess**, nicht im Bridge-Container. Das Bridge-Image bleibt
+reines Go/scratch; das Plugin wird vom laufenden `opencode serve` aus dem
+Workspace geladen.
+
+Dateien im Repo:
+
+- `opencode/plugins/orb-muse/index.ts` – V2-Plugin, registriert das Tool
+  `muse_delegate`.
+- `opencode/plugins/orb-muse/bridge.ts` – HMAC-v2-Signierung und Aufruf
+  von `POST /webhook/opencode`.
+- `opencode/AGENTS.md.example` – optionale Kurzregel für den Workspace.
+
+Installation auf dem Debian-Host:
+
+1. Plugin ins OpenCode-Workspace kopieren (nicht in den Bridge-Container):
+   ```sh
+   install -d /srv/opencode/workspace/.opencode/plugins
+   cp -r opencode/plugins/orb-muse /srv/opencode/workspace/.opencode/plugins/
+   ```
+2. Secret der OpenCode-Rolle bereitstellen. Empfohlen ist eine
+   Secret-Datei (Modus 0600, für den OpenCode-Service-User lesbar),
+   damit das Secret nicht in `opencode.json` oder Workspace-Dateien
+   steht (`opencode:opencode` durch den tatsächlichen Service-User
+   ersetzen):
+   ```sh
+   install -d -m 0755 /etc/orb
+   install -m 0600 -o opencode -g opencode /dev/null /etc/orb/opencode-hmac-secret
+   # Wert von BRIDGE_OPENCODE_HMAC_SECRET aus .env in die Datei schreiben
+   ```
+   Der OpenCode-Service-User braucht zusätzlich:
+   ```sh
+   ORB_BRIDGE_URL=http://127.0.0.1:8787
+   ORB_OPENCODE_SECRET_FILE=/etc/orb/opencode-hmac-secret
+   ```
+   Alternativ `ORB_OPENCODE_HMAC_SECRET` (oder das alte
+   `BRIDGE_OPENCODE_HMAC_SECRET`) in der OpenCode-Umgebung setzen.
+   Plugin-Optionen `bridgeURL`, `secretFile`, `secretEnv` gehen auch
+   über einen `plugins`-Eintrag in `opencode.json(c)`; dann den
+   Plugin-Pfad direkt konfigurieren statt zusätzlich im Workspace zu
+   kopieren, zum Beispiel:
+   ```jsonc
+   {
+     "plugins": [
+       {
+         "package": "/srv/opencode/workspace/.opencode/plugins/orb-muse",
+         "options": {
+           "bridgeURL": "http://127.0.0.1:8787",
+           "secretFile": "/etc/orb/opencode-hmac-secret"
+         }
+       }
+     ]
+   }
+   ```
+3. Delegationsregeln in `/srv/opencode/workspace/AGENTS.md` übernehmen;
+   Vorlage: `opencode/AGENTS.md.example`.
+4. OpenCode lädt lokale Plugins automatisch (notfalls `/reload`). Test:
+   den Build-Agenten mit `muse_delegate` eine Aufgabe einreihen lassen;
+   die Bridge zeigt `kind=result` mit `session_id`, Muses Antwort kommt
+   als neuer User-Prompt in genau derselben Session.
+5. Nur aus der Hauptkonversation delegieren, nicht aus einem Subagent:
+   `context.sessionID` wäre sonst die Child-Session und die Antwort käme
+   nicht in der Session des Nutzers an.
+
+Das Tool reiht nur ein und kehrt sofort zurück; es wartet/pollt nicht.
+Die Antwort kommt über den vorhandenen `reply_to`-Pfad der Bridge als
+neuer Prompt in dieselbe Session, ohne Modell/Agent zu überschreiben.
+Die Idempotenz-ID wird deterministisch aus Session-, Message- und
+Call-ID gebildet, sodass ein Retry desselben Tool-Aufrufs keine zweite
+Muse-Aufgabe erzeugt.
+
+**Sicherheitsgrenze:** OpenCode `shell` erbt `process.env`; wer das
+Secret in die OpenCode-Umgebung legt oder für denselben Unix-User
+lesbar ablegt, kann es mit Shell-Rechten lesen. Das Plugin verhindert
+Prompt-/Config-Leaks, ist aber keine OS-Isolation. Für strikte Trennung
+muss ein separater Signer/MCP-Prozess unter anderem User das Secret
+halten.
+
 ## HTTP-API
 
 Alle Endpunkte außer `/health` brauchen Auth der jeweiligen Rolle:
@@ -295,6 +376,7 @@ go test ./... -count=1
 go test ./... -race
 go vet ./...
 make docker-test   # echter Docker-Test mit frischem Volume
+node --test opencode/plugins/orb-muse/bridge.test.mjs  # optional, Plugin-HMAC/Retry
 ```
 
 Der Docker-Integrationstest (`scripts/docker-integration-test.sh`)
