@@ -230,10 +230,15 @@ func TestNonceStorageFailClosed(t *testing.T) {
 func TestPromptLostResponseNotRetriedUnknown(t *testing.T) {
 	var msgCalls atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"id":"sess-1"}`))
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
 	})
-	mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		msgCalls.Add(1) // Prompt verarbeitet...
 		hj := w.(http.Hijacker)
 		conn, _, _ := hj.Hijack()
@@ -243,7 +248,7 @@ func TestPromptLostResponseNotRetriedUnknown(t *testing.T) {
 	defer ts.Close()
 	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.BackoffBase = time.Millisecond // MaxRetries bleibt 3
-	_, err := c.Prompt(context.Background(), "wichtig", "")
+	_, err := c.Prompt(context.Background(), "wichtig", "", "test-queue-id")
 	if !IsDeliveryUnknown(err) {
 		t.Fatalf("erwartet DeliveryUnknown, bekam %v", err)
 	}
@@ -264,7 +269,7 @@ func TestPrompt5xxNotRetriedUnknownAnd4xxDefinite(t *testing.T) {
 		}))
 		c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 		c.BackoffBase = time.Millisecond
-		_, err := c.Prompt(context.Background(), "x", "sess-1")
+		_, err := c.Prompt(context.Background(), "x", "sess-1", "test-queue-id")
 		ts.Close()
 		if IsDeliveryUnknown(err) != tc.unknown {
 			t.Fatalf("Status %d: unknown=%v err=%v", tc.status, IsDeliveryUnknown(err), err)
@@ -279,8 +284,15 @@ func TestPrompt5xxNotRetriedUnknownAnd4xxDefinite(t *testing.T) {
 func TestWorkerUnknownNoRedelivery(t *testing.T) {
 	var msgCalls atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"id":"sess-1"}`)) })
-	mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
+	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		msgCalls.Add(1)
 		conn, _, _ := w.(http.Hijacker).Hijack()
 		conn.Close()
@@ -317,16 +329,34 @@ func sendingTestServer(t *testing.T, q *Queue, ocURL string) *Server {
 func countingOpenCode(t *testing.T, loseResponse bool) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
+	var lastID atomic.Value
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"id":"sess-1"}`)) })
-	mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
+	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if loseResponse {
 			conn, _, _ := w.(http.Hijacker).Hijack()
 			conn.Close()
 			return
 		}
-		w.Write([]byte(`{"parts":[{"type":"text","text":"fertig"}]}`))
+		raw, _ := io.ReadAll(r.Body)
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		lastID.Store(b.ID)
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := lastID.Load().(string)
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + id + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)

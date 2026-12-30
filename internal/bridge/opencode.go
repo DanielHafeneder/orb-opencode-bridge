@@ -3,6 +3,8 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +17,13 @@ import (
 )
 
 // OpenCodeClient spricht mit `opencode serve` (Standard http://127.0.0.1:4096).
-// API (OpenCode 1.x/2): POST /session -> {id}, POST /session/{id}/message
-// mit {"parts":[{"type":"text","text":"..."}]}, GET /global/health.
-// Passwort nur aus der Umgebung, Basic-Auth als Nutzer "opencode".
+// API (OpenCode 2.7.0, V2): POST /api/session -> {data: Session.Info},
+// POST /api/session/{id}/prompt mit {"id":"...","text":"..."} ->
+// {data: Session.Inbox.User} (nur Annahme, Agent laeuft asynchron),
+// GET /api/session/{id}/message -> {data: [...], cursor: {...}},
+// GET /api/info. Passwort nur aus der Umgebung, Basic-Auth "opencode".
+const OpenCodeWorkspace = "/srv/opencode/workspace"
+
 type OpenCodeClient struct {
 	Base     string
 	Username string
@@ -26,6 +32,9 @@ type OpenCodeClient struct {
 	// Retry-Verhalten; in Tests klein setzbar.
 	MaxRetries  int
 	BackoffBase time.Duration
+	// Polling auf die fertige Assistant-Antwort; in Tests klein setzbar.
+	PollInterval time.Duration
+	PollTimeout  time.Duration
 }
 
 func NewOpenCodeClient(base, username, password string) *OpenCodeClient {
@@ -47,8 +56,10 @@ func NewOpenCodeClient(base, username, password string) *OpenCodeClient {
 				return nil
 			},
 		},
-		MaxRetries:  3,
-		BackoffBase: 500 * time.Millisecond,
+		MaxRetries:   3,
+		BackoffBase:  500 * time.Millisecond,
+		PollInterval: 2 * time.Second,
+		PollTimeout:  10 * time.Minute,
 	}
 }
 
@@ -188,18 +199,46 @@ func (c *OpenCodeClient) doOnce(ctx context.Context, method, path string, payloa
 }
 
 func (c *OpenCodeClient) Health(ctx context.Context) (json.RawMessage, error) {
-	return c.do(ctx, http.MethodGet, "/global/health", nil)
+	return c.do(ctx, http.MethodGet, "/api/info", nil)
 }
 
-// PromptResult: Session-ID + rohe Antwort von OpenCode.
+// PromptResult: Session-ID, extrahierter Antworttext + rohe
+// Assistant-Nachrichten des Turns.
 type PromptResult struct {
 	SessionID string          `json:"session_id"`
+	Text      string          `json:"text"`
 	Result    json.RawMessage `json:"result"`
 }
 
-// Prompt sendet einen Prompt. Ohne SessionID wird eine neue Session
-// angelegt; mit SessionID geht es im selben Gespraech weiter.
-func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*PromptResult, error) {
+type v2Envelope struct {
+	Data json.RawMessage `json:"data"`
+}
+
+// sessionIDForQueue: deterministische, gueltige Session-ID aus der
+// Queue-ID. Format laut Session.ID-Spec: ses_ + 12 Hex-Zeichen +
+// 14 Base62-Zeichen. Hex ist Teilmenge von Base62, daher erfuellt
+// ses_ + 26 Hex-Zeichen das Format. Die V2-API gibt bei bereits
+// vorhandener ID die bestehende Session unveraendert zurueck, ein
+// verlorener Create-Response erzeugt so keine zweite Session.
+func sessionIDForQueue(idempotencyKey string) string {
+	sum := sha256.Sum256([]byte("orb-bridge-session:" + idempotencyKey))
+	return "ses_" + hex.EncodeToString(sum[:13])
+}
+
+// promptMessageID: deterministische Idempotenz-ID aus der Queue-ID.
+// Die V2-API gibt bei gleicher ID das Original zurueck statt eine
+// zweite Nachricht anzulegen; trotzdem wird nie blind wiederholt.
+func promptMessageID(idempotencyKey string) string {
+	sum := sha256.Sum256([]byte("orb-bridge:" + idempotencyKey))
+	return "msg_" + hex.EncodeToString(sum[:16])
+}
+
+// Prompt sendet einen Prompt (V2, asynchron) und wartet per Polling
+// auf die fertige Assistant-Antwort. Die Annahme-Antwort
+// (Session.Inbox.User) ist NICHT die fertige Antwort. Fertig ist ein
+// Turn erst, wenn nach unserer User-Nachricht ein idle-Marker steht.
+// Ohne SessionID wird eine neue Session im festen Workspace angelegt.
+func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID, idempotencyKey string) (*PromptResult, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("Prompt leer")
 	}
@@ -207,38 +246,199 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*P
 		return nil, errors.New("Session-ID ungueltig")
 	}
 	if sessionID == "" {
-		raw, err := c.do(ctx, http.MethodPost, "/session", map[string]any{})
+		if idempotencyKey == "" {
+			// Ohne Queue-ID keine deterministische Session-ID: lieber
+			// gar nicht senden als blind eine Session erzeugen.
+			return nil, fmt.Errorf("%w: Idempotenz-Schluessel fuer Session-Erstellung fehlt", errNotSent)
+		}
+		wantID := sessionIDForQueue(idempotencyKey)
+		raw, err := c.do(ctx, http.MethodPost, "/api/session", map[string]any{
+			"id":       wantID,
+			"location": map[string]any{"directory": OpenCodeWorkspace},
+		})
 		if err != nil {
-			return nil, fmt.Errorf("Session anlegen: %w", err)
+			// Session koennte serverseitig angelegt sein: unklarer
+			// Ausgang = unknown, niemals blind erneut erstellen.
+			// Eindeutig (Dial/4xx) bleibt eindeutig.
+			return nil, fmt.Errorf("Session anlegen: %w", classifyPromptError(err))
 		}
-		var s struct {
-			ID        string `json:"id"`
-			SessionID string `json:"sessionID"`
+		var env v2Envelope
+		var info struct {
+			ID string `json:"id"`
 		}
-		if err := json.Unmarshal(raw, &s); err != nil {
-			// Generisch, ohne Response-Body (koennte Prompt-Inhalte
-			// oder interne Details enthalten).
-			return nil, errors.New("Session-Antwort ungueltig")
+		if json.Unmarshal(raw, &env) != nil || len(env.Data) == 0 || json.Unmarshal(env.Data, &info) != nil || info.ID == "" {
+			return nil, &DeliveryUnknownError{Cause: errors.New("Session-Antwort ungueltig oder ohne ID")}
 		}
-		sessionID = s.ID
-		if sessionID == "" {
-			sessionID = s.SessionID
+		if info.ID != wantID || !sessionPattern.MatchString(info.ID) {
+			return nil, &DeliveryUnknownError{Cause: errors.New("Session-Antwort mit unerwarteter ID")}
 		}
-		if sessionID == "" {
-			return nil, errors.New("Session-Antwort ohne ID")
-		}
-		// Von OpenCode gelieferte ID vor jeder Weiterverwendung
-		// (URL-Pfad, Queue, Rueckgabe an Muse) strikt validieren.
-		if !sessionPattern.MatchString(sessionID) {
-			return nil, errors.New("Session-Antwort mit ungueltiger ID")
-		}
+		sessionID = info.ID
 	}
-	path := "/session/" + url.PathEscape(sessionID) + "/message"
-	raw, err := c.do(ctx, http.MethodPost, path, map[string]any{
-		"parts": []map[string]any{{"type": "text", "text": text}},
-	})
+	msgID := ""
+	body := map[string]any{"text": text}
+	if idempotencyKey != "" {
+		msgID = promptMessageID(idempotencyKey)
+		body["id"] = msgID
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/prompt"
+	raw, err := c.do(ctx, http.MethodPost, path, body)
 	if err != nil {
 		return nil, fmt.Errorf("Prompt senden: %w", classifyPromptError(err))
 	}
-	return &PromptResult{SessionID: sessionID, Result: raw}, nil
+	// Annahme pruefen: data muss die eingereihte User-Nachricht sein.
+	var env v2Envelope
+	var inbox struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &env) != nil || len(env.Data) == 0 || json.Unmarshal(env.Data, &inbox) != nil || inbox.ID == "" {
+		// Prompt koennte angenommen sein: Ergebnis unbekannt, kein Retry.
+		return nil, &DeliveryUnknownError{Cause: errors.New("Prompt-Annahme-Antwort ungueltig")}
+	}
+	if msgID == "" {
+		msgID = inbox.ID
+	}
+	return c.waitForAnswer(ctx, sessionID, msgID)
+}
+
+type v2Message struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Outcome string `json:"outcome"`
+	Finish  string `json:"finish"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+// maxMessagePages begrenzt das Nachladen aelterer Seiten pro Poll
+// (100 Nachrichten/Seite). Fehlt unsere User-Nachricht auch danach,
+// wird KEIN Ergebnis geraten: weiter pollen bis PollTimeout, dann
+// unknown. Ein idle/assistant ohne unsere User-Nachricht im
+// geladenen Fenster beweist nie unseren Turn.
+const maxMessagePages = 10
+
+type v2MessagePage struct {
+	Data   []json.RawMessage `json:"data"`
+	Cursor struct {
+		Previous string `json:"previous"`
+		Next     string `json:"next"`
+	} `json:"cursor"`
+}
+
+// fetchTurnMessages laedt die neuesten Nachrichten (desc) und, falls
+// unsere User-Nachricht nicht darunter ist, begrenzt aeltere Seiten
+// ueber cursor.next nach (ohne order, wie die API verlangt).
+// Rueckgabe chronologisch. Fehler/ungueltige Daten = DeliveryUnknown.
+func (c *OpenCodeClient) fetchTurnMessages(ctx context.Context, sessionID, msgID string, deadline time.Time) ([]v2Message, map[string]json.RawMessage, error) {
+	base := "/api/session/" + url.PathEscape(sessionID) + "/message"
+	path := base + "?order=desc&limit=100"
+	var desc []json.RawMessage
+	seenCursors := map[string]bool{}
+	for page := 0; page < maxMessagePages; page++ {
+		if time.Now().After(deadline) {
+			return nil, nil, &DeliveryUnknownError{Cause: errors.New("Timeout beim Warten auf OpenCode-Antwort")}
+		}
+		raw, err := c.do(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return nil, nil, &DeliveryUnknownError{Cause: fmt.Errorf("Antwort abholen: %w", err)}
+		}
+		var pg v2MessagePage
+		if json.Unmarshal(raw, &pg) != nil || pg.Data == nil {
+			return nil, nil, &DeliveryUnknownError{Cause: errors.New("Nachrichten-Antwort ungueltig")}
+		}
+		desc = append(desc, pg.Data...)
+		found := false
+		for _, r := range pg.Data {
+			var m v2Message
+			if json.Unmarshal(r, &m) != nil {
+				return nil, nil, &DeliveryUnknownError{Cause: errors.New("Nachricht ungueltig")}
+			}
+			if m.ID == msgID {
+				found = true
+			}
+		}
+		if found || pg.Cursor.Next == "" {
+			break
+		}
+		if len(pg.Cursor.Next) > 4096 || seenCursors[pg.Cursor.Next] {
+			return nil, nil, &DeliveryUnknownError{Cause: errors.New("Nachrichten-Cursor ungueltig")}
+		}
+		seenCursors[pg.Cursor.Next] = true
+		path = base + "?limit=100&cursor=" + url.QueryEscape(pg.Cursor.Next)
+	}
+	msgs := make([]v2Message, 0, len(desc))
+	rawByID := map[string]json.RawMessage{}
+	for i := len(desc) - 1; i >= 0; i-- {
+		var m v2Message
+		if json.Unmarshal(desc[i], &m) != nil {
+			return nil, nil, &DeliveryUnknownError{Cause: errors.New("Nachricht ungueltig")}
+		}
+		msgs = append(msgs, m)
+		rawByID[m.ID] = desc[i]
+	}
+	return msgs, rawByID, nil
+}
+
+// waitForAnswer pollt die Nachrichtenliste, bis nach unserer
+// User-Nachricht ein idle-Marker den Turn abschliesst. Nur
+// outcome=succeeded ist Erfolg; failed/interrupted sind Fehler
+// (als DeliveryUnknown, damit der Worker nie erneut sendet),
+// jeder andere Outcome-Wert ist ungueltig = unknown. Ohne
+// Idle-Marker (z. B. naechster User-Turn) gibt es KEINEN Erfolg
+// und keine Teilantwort: unknown. Timeout/Fehler nach Annahme
+// = DeliveryUnknown, niemals erneutes Senden.
+func (c *OpenCodeClient) waitForAnswer(ctx context.Context, sessionID, msgID string) (*PromptResult, error) {
+	deadline := time.Now().Add(c.PollTimeout)
+	for {
+		msgs, rawByID, err := c.fetchTurnMessages(ctx, sessionID, msgID, deadline)
+		if err != nil {
+			return nil, err
+		}
+		seen := false
+		var texts []string
+		var assistant []json.RawMessage
+		for _, m := range msgs {
+			if m.ID == msgID {
+				seen = true
+				continue
+			}
+			if !seen {
+				continue
+			}
+			switch m.Type {
+			case "assistant":
+				assistant = append(assistant, rawByID[m.ID])
+				for _, part := range m.Content {
+					if part.Type == "text" && part.Text != "" {
+						texts = append(texts, part.Text)
+					}
+				}
+			case "idle":
+				switch m.Outcome {
+				case "succeeded":
+					result, _ := json.Marshal(map[string]any{
+						"text": strings.Join(texts, "\n"), "outcome": m.Outcome, "messages": assistant,
+					})
+					return &PromptResult{SessionID: sessionID, Text: strings.Join(texts, "\n"), Result: result}, nil
+				case "failed", "interrupted":
+					return nil, &DeliveryUnknownError{Cause: fmt.Errorf("OpenCode-Turn %s, kein erneuter Versuch", m.Outcome)}
+				default:
+					return nil, &DeliveryUnknownError{Cause: errors.New("Idle-Marker mit ungueltigem Outcome")}
+				}
+			case "user":
+				// Naechster Turn ohne Idle-Abschluss unseres Turns:
+				// unvollstaendig, keine Antwort zurueckgeben.
+				return nil, &DeliveryUnknownError{Cause: errors.New("Turn ohne Idle-Abschluss beendet")}
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, &DeliveryUnknownError{Cause: errors.New("Timeout beim Warten auf OpenCode-Antwort")}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, &DeliveryUnknownError{Cause: ctx.Err()}
+		case <-time.After(c.PollInterval):
+		}
+	}
 }
