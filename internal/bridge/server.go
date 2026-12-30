@@ -288,61 +288,35 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 	//   sein; Idempotenz-Schluessel wird aus reply_to abgeleitet, damit
 	//   dieselbe Rueckantwort nie doppelt eingereiht/ausgefuehrt wird.
 	idemKey := p.IdempotencyKey
+	var item *Item
+	var dup bool
 	if p.ReplyTo != "" {
-		orig, err := s.queue.Get(p.ReplyTo)
-		if err != nil || orig.Direction != DirToOrb || (orig.Kind != "event" && orig.Kind != "result") {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "reply_to gehoert zu keinem OpenCode-Auftrag"})
+		// Atomar in der Queue: Status-/Session-Pruefung,
+		// Duplikaterkennung und Einreihung unter einem Lock, damit
+		// paralleler Ack/Lease-Ablauf nichts dazwischen veraendern
+		// kann. Idempotenz-Schluessel wird aus reply_to abgeleitet.
+		item, dup, err = s.queue.AddReply(p.ReplyTo, p.SessionID, kind, json.RawMessage(body))
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrReplyForbidden):
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "reply_to gehoert zu keinem OpenCode-Auftrag oder session_id passt nicht"})
+			case errors.Is(err, ErrReplyConflict):
+				writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist nicht geclaimt"})
+			default:
+				s.queueError(w, err)
+			}
 			return
 		}
-		origSession := orig.SessionID
-		if origSession == "" {
-			var op payload
-			if json.Unmarshal(orig.Payload, &op) == nil {
-				origSession = op.SessionID
-			}
-		}
-		if origSession == "" || p.SessionID != origSession {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id muss die Orchestrator-Session des reply_to-Auftrags sein"})
+	} else {
+		if p.SessionID != "" && !s.queue.HasKnownSession(p.SessionID) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id gehoert zu keiner Bridge-Aufgabe"})
 			return
 		}
-		// Nur ein bereits geclaimter Auftrag darf regulaer beantwortet
-		// werden. pending (inkl. abgelaufener Claim-Lease, Get liefert
-		// den effektiven Status) wird abgelehnt: Muse hat den Auftrag
-		// noch nicht uebernommen. done ist nur zur sicheren
-		// Duplikaterkennung erlaubt, wenn die Rueckantwort bereits
-		// existiert; dann liefert Add duplicate=true statt einen
-		// zweiten Prompt einzureihen. Alle anderen Zustaende
-		// (dead/unknown/sending/delivered) sind nicht beantwortbar.
-		switch orig.Status {
-		case StatusClaimed:
-		case StatusDone:
-			exists := false
-			for _, it := range s.queue.List(DirToOpenCode, "", 0) {
-				if it.ReplyTo == p.ReplyTo {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist bereits erledigt"})
-				return
-			}
-		default:
-			writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist nicht geclaimt"})
+		item, dup, err = s.queue.Add(DirToOpenCode, kind, json.RawMessage(body), idemKey)
+		if err != nil {
+			s.queueError(w, err)
 			return
 		}
-		// Idempotenz-Schluessel immer ableiten, nie vom Aufrufer
-		// ueberschreiben lassen: sonst koennte dieselbe Rueckantwort
-		// mit anderem Schluessel doppelt eingereiht werden.
-		idemKey = "reply:" + p.ReplyTo
-	} else if p.SessionID != "" && !s.queue.HasKnownSession(p.SessionID) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id gehoert zu keiner Bridge-Aufgabe"})
-		return
-	}
-	item, dup, err := s.queue.Add(DirToOpenCode, kind, json.RawMessage(body), idemKey)
-	if err != nil {
-		s.queueError(w, err)
-		return
 	}
 	if !dup {
 		s.enqueued.Add(1)

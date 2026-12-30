@@ -3,9 +3,11 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 )
@@ -360,5 +362,164 @@ func TestReplyToDoneWithoutReplyRejected(t *testing.T) {
 		map[string]any{"kind": "prompt", "prompt": "zu spaet", "session_id": "ses-orch-done", "reply_to": claim.Item.ID})
 	if code != http.StatusConflict {
 		t.Fatalf("reply_to bei done ohne Rueckantwort: HTTP %d", code)
+	}
+}
+
+// Concurrency: parallele identische Rueckantworten reihen genau eine
+// ein, alle anderen sind Duplikate (keine Regression, atomares
+// AddReply statt Get+Add).
+func TestReplyConcurrentIdenticalExactlyOne(t *testing.T) {
+	ts, q, c := newTestServer(t, testConfig(), nil)
+	ctx := context.Background()
+	code, _, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": "Auftrag", "session_id": "ses-orch-race"})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("webhook: %d %v", code, err)
+	}
+	code, raw, err := c.Do(ctx, http.MethodPost, "/queue/claim", map[string]any{"direction": DirToOrb})
+	if err != nil || code != 200 {
+		t.Fatalf("claim: %d %v", code, err)
+	}
+	var claim struct {
+		Item *Item `json:"item"`
+	}
+	if json.Unmarshal(raw, &claim) != nil || claim.Item == nil {
+		t.Fatalf("claim-Antwort: %s", raw)
+	}
+	const n = 16
+	codes := make([]int, n)
+	dups := make([]bool, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			code, raw, err := c.Do(ctx, http.MethodPost, "/webhook/orb",
+				map[string]any{"kind": "prompt", "prompt": "Antwort", "session_id": "ses-orch-race", "reply_to": claim.Item.ID})
+			if err != nil {
+				t.Errorf("reply %d: %v", i, err)
+				return
+			}
+			codes[i] = code
+			var resp struct {
+				Duplicate bool `json:"duplicate"`
+			}
+			_ = json.Unmarshal(raw, &resp)
+			dups[i] = resp.Duplicate
+		}(i)
+	}
+	wg.Wait()
+	fresh := 0
+	for i := 0; i < n; i++ {
+		if codes[i] != http.StatusAccepted {
+			t.Fatalf("parallele Rueckantwort %d: HTTP %d", i, codes[i])
+		}
+		if !dups[i] {
+			fresh++
+		}
+	}
+	if fresh != 1 {
+		t.Fatalf("genau eine frische Rueckantwort erwartet, %d", fresh)
+	}
+	if got := q.List(DirToOpenCode, StatusPending, 100); len(got) != 1 {
+		t.Fatalf("Queue-Eintraege: %d", len(got))
+	}
+}
+
+// Race Rueckantwort vs. Ack: atomar bedeutet, entweder die
+// Rueckantwort wird noch im claimed-Zustand eingereiht (dann
+// existiert sie) oder der Ack gewinnt und die Rueckantwort wird mit
+// Konflikt abgelehnt (dann existiert keine). Niemals darf eine
+// Rueckantwort bei done ohne vorherige Existenz entstehen.
+func TestReplyVsAckRaceAtomic(t *testing.T) {
+	for iter := 0; iter < 50; iter++ {
+		q, err := NewQueue(":memory:", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig, _, err := q.Add(DirToOrb, "result",
+			json.RawMessage(`{"kind":"result","text":"x","session_id":"ses-race"}`), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.Claim(DirToOrb, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		payload := json.RawMessage(`{"kind":"prompt","prompt":"Antwort","session_id":"ses-race","reply_to":"` + orig.ID + `"}`)
+		var wg sync.WaitGroup
+		var replyErr, ackErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _, replyErr = q.AddReply(orig.ID, "ses-race", "prompt", payload)
+		}()
+		go func() {
+			defer wg.Done()
+			ackErr = q.Ack(orig.ID)
+		}()
+		wg.Wait()
+		if ackErr != nil {
+			t.Fatalf("ack: %v", ackErr)
+		}
+		replies := q.List(DirToOpenCode, "", 100)
+		if replyErr == nil {
+			if len(replies) != 1 {
+				t.Fatalf("iter %d: Rueckantwort ok, aber %d Eintraege", iter, len(replies))
+			}
+		} else {
+			if !errors.Is(replyErr, ErrReplyConflict) {
+				t.Fatalf("iter %d: unerwarteter Fehler %v", iter, replyErr)
+			}
+			if len(replies) != 0 {
+				t.Fatalf("iter %d: abgelehnte Rueckantwort trotzdem eingereiht", iter)
+			}
+		}
+		_ = q.Close()
+	}
+}
+
+// Alle nicht-claimed Zustaende werden abgelehnt, done nur als
+// Duplikat einer existierenden Rueckantwort.
+func TestAddReplyStatusesRejected(t *testing.T) {
+	for _, status := range []string{StatusPending, StatusDead, StatusUnknown, StatusSending, StatusDelivered} {
+		q, err := NewQueue(":memory:", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig, _, err := q.Add(DirToOrb, "result",
+			json.RawMessage(`{"kind":"result","text":"x","session_id":"ses-st"}`), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.mu.Lock()
+		q.items[orig.ID].Status = status
+		q.mu.Unlock()
+		payload := json.RawMessage(`{"kind":"prompt","prompt":"A","session_id":"ses-st","reply_to":"` + orig.ID + `"}`)
+		if _, _, err := q.AddReply(orig.ID, "ses-st", "prompt", payload); !errors.Is(err, ErrReplyConflict) {
+			t.Fatalf("Status %s: err=%v", status, err)
+		}
+		if got := q.List(DirToOpenCode, "", 100); len(got) != 0 {
+			t.Fatalf("Status %s: Rueckantwort eingereiht", status)
+		}
+		_ = q.Close()
+	}
+	// Abgelaufene Claim-Lease zaehlt als pending und wird abgelehnt.
+	q, err := NewQueue(":memory:", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	orig, _, err := q.Add(DirToOrb, "result",
+		json.RawMessage(`{"kind":"result","text":"x","session_id":"ses-st"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Claim(DirToOrb, time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	payload := json.RawMessage(`{"kind":"prompt","prompt":"A","session_id":"ses-st","reply_to":"` + orig.ID + `"}`)
+	if _, _, err := q.AddReply(orig.ID, "ses-st", "prompt", payload); !errors.Is(err, ErrReplyConflict) {
+		t.Fatalf("abgelaufene Lease: err=%v", err)
 	}
 }
