@@ -46,7 +46,10 @@ var (
 	ErrBadSignature = errors.New("ungueltige Signatur")
 	ErrStaleRequest = errors.New("Request zu alt oder aus der Zukunft")
 	ErrReplay       = errors.New("Nonce bereits verwendet (Replay)")
-	ErrBadNonce     = errors.New("Nonce ungueltig")
+	// ErrNonceStore: persistentes Verbrauchen fehlgeschlagen; Request
+	// wird fail-closed abgelehnt statt ohne Replay-Schutz zu laufen.
+	ErrNonceStore = errors.New("Nonce konnte nicht persistent verbraucht werden")
+	ErrBadNonce   = errors.New("Nonce ungueltig")
 )
 
 // SignRequest erzeugt die Signatur fuer einen konkreten Request
@@ -73,12 +76,20 @@ type Verifier struct {
 	secret string
 	window time.Duration
 	now    func() time.Time
+	store  *NonceStore // nil = nur Prozessspeicher
 
 	mu     sync.Mutex
 	nonces map[string]time.Time // nonce -> Ablaufzeit
 }
 
 func NewVerifier(role Role, secret string, window time.Duration) *Verifier {
+	return NewVerifierWithStore(role, secret, window, nil)
+}
+
+// NewVerifierWithStore: mit NonceStore ueberlebt der Replay-Schutz
+// einen Bridge-Neustart innerhalb des Replay-Fensters. Rollen- und
+// HMAC-Semantik bleiben unveraendert; Nonces sind pro Rolle getrennt.
+func NewVerifierWithStore(role Role, secret string, window time.Duration, store *NonceStore) *Verifier {
 	if window <= 0 {
 		window = 5 * time.Minute
 	}
@@ -87,6 +98,7 @@ func NewVerifier(role Role, secret string, window time.Duration) *Verifier {
 		secret: secret,
 		window: window,
 		now:    time.Now,
+		store:  store,
 		nonces: make(map[string]time.Time),
 	}
 }
@@ -156,6 +168,7 @@ func (v *Verifier) VerifyRequest(method, target, timestampHeader, nonce, signatu
 		return err
 	}
 	now := v.now()
+	expires := reqTime.Add(v.window)
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for n, exp := range v.nonces {
@@ -166,7 +179,16 @@ func (v *Verifier) VerifyRequest(method, target, timestampHeader, nonce, signatu
 	if _, seen := v.nonces[nonce]; seen {
 		return ErrReplay
 	}
-	v.nonces[nonce] = reqTime.Add(v.window)
+	if v.store != nil {
+		seen, err := v.store.Consume(v.role, nonce, expires, now)
+		if err != nil {
+			return ErrNonceStore
+		}
+		if seen {
+			return ErrReplay
+		}
+	}
+	v.nonces[nonce] = expires
 	return nil
 }
 

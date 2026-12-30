@@ -70,17 +70,23 @@ func serve(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	q, err := bridge.NewQueue(cfg.DBPath, cfg.MaxQueueItems)
+	q, err := bridge.NewQueueWithOptions(cfg.DBPath, cfg.QueueOptions())
 	if err != nil {
 		return err
 	}
 	defer q.Close()
+	// Persistenter Replay-Schutz im selben Volume wie die Queue.
+	nonces, err := bridge.NewNonceStore(cfg.NoncePath())
+	if err != nil {
+		return err
+	}
+	defer nonces.Close()
 
 	var client *bridge.OpenCodeClient
 	if cfg.OpenCodeURL != "" {
 		client = bridge.NewOpenCodeClient(cfg.OpenCodeURL, cfg.OpenCodeUser, cfg.OpenCodePass)
 	}
-	srv := bridge.NewServer(cfg, q, client, log)
+	srv := bridge.NewServerWithNonceStore(cfg, q, client, log, nonces)
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),
@@ -214,7 +220,7 @@ func cliCompact() error {
 	if err != nil {
 		return err
 	}
-	q, err := bridge.NewQueue(cfg.DBPath, cfg.MaxQueueItems)
+	q, err := bridge.NewQueueWithOptions(cfg.DBPath, cfg.QueueOptions())
 	if err != nil {
 		return err
 	}

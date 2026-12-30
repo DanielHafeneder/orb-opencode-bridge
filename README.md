@@ -44,6 +44,12 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   mit-signiert: keine Übertragung auf andere Endpunkte, altes Schema wird
   abgelehnt. `X-Timestamp` ±5 Minuten, einmalige `X-Nonce` pro Rolle
   (Replay-Schutz, Nonce wird erst nach gültiger Signatur verbraucht).
+  Verbrauchte Nonces werden persistent in einer kleinen JSONL-Datei im
+  Queue-Volume gespeichert (nur SHA-256-Hash aus Rolle+Nonce, `0600`,
+  fsync vor Antwort, Ablauf nach dem Replay-Fenster, Kompaktierung),
+  damit ein Neustart innerhalb des Fensters keinen Replay erlaubt.
+  Schlägt das Schreiben fehl, wird der Request fail-closed abgelehnt.
+  Annahme: genau eine Bridge-Instanz pro Volume.
 - **Secrets:** je Rolle mind. 32 Zeichen, müssen verschieden sein (Start
   verweigert sonst), nur in `.env` auf dem Host (Dateirechte 600), nie im
   Repo. Claude-Secret kennt nur die Claude-Seite, OpenCode-Secret nur die
@@ -124,6 +130,17 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
   Inhalt), statt stillschweigend übersprungen zu werden.
 - **At-least-once:** Claim mit Lease, Ack/Nack, Dead-Letter nach
   `BRIDGE_MAX_ATTEMPTS` Fehlversuchen statt Endlosschleife.
+- **Ressourcenbegrenzung:** `BRIDGE_MAX_QUEUE_ITEMS` zählt aktive
+  (pending+claimed) Items, `BRIDGE_MAX_STORED_QUEUE_ITEMS` (Standard
+  20000) alle gespeicherten inkl. done/delivered/dead, und
+  `BRIDGE_MAX_QUEUE_LOG_BYTES` (Standard 64 MiB) die Log-Dateigröße.
+  An einer Grenze wird erst kompaktiert; entfernt werden dabei nur
+  abgelaufene Einträge (`BRIDGE_DONE_RETENTION_DAYS`, Standard 7 Tage;
+  `BRIDGE_DEAD_LETTER_RETENTION_DAYS`, Standard 30 Tage), pending/
+  claimed nie. Reicht das nicht, wird die neue Nachricht mit 503
+  abgelehnt – keine stillschweigende Löschung, keine verlorene
+  Nachricht. Status-Events an der Log-Grenze lösen ebenfalls erst
+  eine Kompaktierung der Historie aus.
 - **Idempotenz:** `idempotency_key` pro Richtung genamespaced, verhindert
   Doppelzustellung und ID-Leaks zwischen den Richtungen.
 - Worker stellt `to_opencode`-Prompts im Hintergrund zu; optional
@@ -192,7 +209,10 @@ Ergebnis, startet den Container neu und liest die Nachricht per Claim
 wieder aus – Queue-Datei erstellen, beschreiben und nach Neustart
 lesen, ohne root und ohne offene Dateirechte.
 
-Abgedeckt u. a.: Rollen-Happy-Paths, Muse kann `to_opencode` nicht
+Abgedeckt u. a.: Queue-Gesamt-/Log-Grenzen und Retention/Kompaktierung
+ohne Datenverlust, OpenCode-Response-Bodies nie in Fehlern und
+Session-ID-Validierung, Nonce-Replay über Neustart (Unit + HTTP),
+Rollen-Happy-Paths, Muse kann `to_opencode` nicht
 claimen/ack/nacken und keine OpenCode-Ereignisse fälschen, OpenCode kann
 keine Aufgaben einreichen und nichts claimen, falsche Secrets, alte
 Timestamps, Replay/Cross-Route/Legacy-Signaturen, ungültige Richtungen/
@@ -209,6 +229,10 @@ Siehe `.env.example`. Pflicht: `BRIDGE_CLAUDE_HMAC_SECRET`,
 `BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
 `OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
 `OPENCODE_SERVER_PASSWORD` Pflicht), `OPENCODE_SERVER_USERNAME`,
-`BRIDGE_MAX_BODY_BYTES` (≤256 KiB), `BRIDGE_MAX_QUEUE_ITEMS`,
+`BRIDGE_MAX_BODY_BYTES` (≤256 KiB), `BRIDGE_MAX_QUEUE_ITEMS` (aktiv),
+`BRIDGE_MAX_STORED_QUEUE_ITEMS` (gesamt, Standard 20000),
+`BRIDGE_MAX_QUEUE_LOG_BYTES` (Standard 64 MiB),
+`BRIDGE_DONE_RETENTION_DAYS` (7), `BRIDGE_DEAD_LETTER_RETENTION_DAYS`
+(30), `BRIDGE_NONCE_DB` (Standard: `BRIDGE_DB` + `.nonces.jsonl`),
 `BRIDGE_MAX_ATTEMPTS`, `BRIDGE_RATE_PER_MINUTE`, `BRIDGE_OPENCODE_WAIT=1`.
 Das alte gemeinsame `BRIDGE_HMAC_SECRET` wird nicht mehr gelesen.

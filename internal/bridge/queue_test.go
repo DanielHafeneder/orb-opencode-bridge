@@ -336,3 +336,196 @@ func TestQueueCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Gesamtgrenze: done/delivered/dead zaehlen mit. Ist sie erreicht,
+// wird die neue Nachricht abgelehnt (kein stilles Loeschen); erst
+// nach Ablauf der Retention gibt die Auto-Kompaktierung Platz frei.
+func TestQueueStoredLimitCountsDoneAndDead(t *testing.T) {
+	q, err := NewQueueWithOptions(":memory:", QueueOptions{
+		MaxActiveItems: 10, MaxStoredItems: 3, MaxLogBytes: 1 << 20,
+		DoneRetention: time.Hour, DeadLetterRetention: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	q.now = func() time.Time { return now }
+	var ids []string
+	for i := 0; i < 3; i++ {
+		it, _, err := q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, it.ID)
+	}
+	// Alle erledigt/dead: aktiv=0, aber gespeichert=3 = Grenze.
+	if err := q.Ack(ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Ack(ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if dead, err := q.Nack(ids[2], "boom", 1); err != nil || !dead {
+		t.Fatalf("dead: %v %v", dead, err)
+	}
+	if _, _, err := q.Add(DirToOrb, "event", json.RawMessage(`{}`), ""); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("Gesamtgrenze nicht durchgesetzt: %v", err)
+	}
+	if q.StoredCount() != 3 {
+		t.Fatalf("stillschweigend geloescht: stored=%d", q.StoredCount())
+	}
+	for _, id := range ids {
+		if _, err := q.Get(id); err != nil {
+			t.Fatalf("Nachricht an Grenze verloren: %v", err)
+		}
+	}
+	// Nach Retention-Ablauf raeumt die Auto-Kompaktierung auf.
+	now = now.Add(2 * time.Hour)
+	if _, _, err := q.Add(DirToOrb, "event", json.RawMessage(`{}`), ""); err != nil {
+		t.Fatalf("Add nach Retention-Ablauf: %v", err)
+	}
+	if q.StoredCount() != 1 {
+		t.Fatalf("abgelaufene Eintraege nicht entfernt: stored=%d", q.StoredCount())
+	}
+}
+
+// Dead-Letter-Retention: vor Ablauf bleibt dead erhalten, danach
+// entfernt Compact ihn; pending wird nie entfernt, egal wie alt.
+func TestQueueCompactDeadLetterRetention(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, err := NewQueueWithOptions(path, QueueOptions{
+		MaxActiveItems: 10, MaxStoredItems: 100, MaxLogBytes: 1 << 20,
+		DoneRetention: time.Hour, DeadLetterRetention: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	q.now = func() time.Time { return now }
+	deadIt, _, _ := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"prompt":"x"}`), "")
+	if dead, err := q.Nack(deadIt.ID, "boom", 1); err != nil || !dead {
+		t.Fatalf("dead: %v %v", dead, err)
+	}
+	pendingIt, _, _ := q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+	doneIt, _, _ := q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+	if err := q.Ack(doneIt.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 2h spaeter: done (1h) faellt raus, dead (24h) und pending bleiben.
+	now = now.Add(2 * time.Hour)
+	if err := q.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Get(doneIt.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("abgelaufenes done noch da: %v", err)
+	}
+	if got, err := q.Get(deadIt.ID); err != nil || got.Status != StatusDead {
+		t.Fatalf("dead vor Retention entfernt: %v %+v", err, got)
+	}
+	if _, err := q.Get(pendingIt.ID); err != nil {
+		t.Fatalf("pending entfernt: %v", err)
+	}
+	// 25h spaeter: dead faellt raus, pending bleibt immer.
+	now = now.Add(25 * time.Hour)
+	if err := q.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.Get(deadIt.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("abgelaufenes dead noch da: %v", err)
+	}
+	if _, err := q.Get(pendingIt.ID); err != nil {
+		t.Fatalf("altes pending entfernt: %v", err)
+	}
+	q.Close()
+	// Neustart nach Kompaktierung: pending ueberlebt.
+	q2, err := NewQueueWithOptions(path, QueueOptions{MaxActiveItems: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q2.Close()
+	if _, err := q2.Get(pendingIt.ID); err != nil {
+		t.Fatalf("pending nach Neustart verloren: %v", err)
+	}
+}
+
+// Log-Grenze: Datei waechst nie ueber MaxLogBytes; an der Grenze wird
+// abgelehnt statt geloescht, und der Zustand bleibt nach Neustart lesbar.
+func TestQueueLogBytesLimitRejectsWithoutLoss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	opts := QueueOptions{MaxActiveItems: 1000, MaxStoredItems: 1000, MaxLogBytes: 4096}
+	q, err := NewQueueWithOptions(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := json.RawMessage(`{"text":"` + strings.Repeat("x", 300) + `"}`)
+	var ids []string
+	for {
+		it, _, err := q.Add(DirToOrb, "event", payload, "")
+		if err != nil {
+			if !errors.Is(err, ErrQueueFull) {
+				t.Fatalf("erwartet ErrQueueFull an Log-Grenze: %v", err)
+			}
+			break
+		}
+		ids = append(ids, it.ID)
+		if len(ids) > 100 {
+			t.Fatal("Log-Grenze nie erreicht")
+		}
+	}
+	if len(ids) == 0 {
+		t.Fatal("keine Nachricht angenommen")
+	}
+	if q.LogBytes() > opts.MaxLogBytes {
+		t.Fatalf("Log groesser als Grenze: %d > %d", q.LogBytes(), opts.MaxLogBytes)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() > opts.MaxLogBytes {
+		t.Fatalf("Datei groesser als Grenze: %d > %d", st.Size(), opts.MaxLogBytes)
+	}
+	q.Close()
+	q2, err := NewQueueWithOptions(path, opts)
+	if err != nil {
+		t.Fatalf("Neustart an Log-Grenze: %v", err)
+	}
+	defer q2.Close()
+	if q2.StoredCount() != len(ids) {
+		t.Fatalf("Nachrichten verloren: %d statt %d", q2.StoredCount(), len(ids))
+	}
+	for _, id := range ids {
+		if _, err := q2.Get(id); err != nil {
+			t.Fatalf("Nachricht verloren: %v", err)
+		}
+	}
+}
+
+// Viele Status-Events duerfen das Log nicht unbegrenzt aufblaehen:
+// Auto-Kompaktierung an der Grenze schrumpft die Historie, der
+// Zustand (Attempts) bleibt erhalten.
+func TestQueueLogLimitAutoCompactsHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	opts := QueueOptions{MaxActiveItems: 10, MaxStoredItems: 100, MaxLogBytes: 2048}
+	q, err := NewQueueWithOptions(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	it, _, err := q.Add(DirToOpenCode, "prompt", json.RawMessage(`{"prompt":"x"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		if _, err := q.Nack(it.ID, "fehler", 10000); err != nil {
+			t.Fatalf("Nack %d an Log-Grenze: %v", i, err)
+		}
+		if q.LogBytes() > opts.MaxLogBytes {
+			t.Fatalf("Log ueber Grenze gewachsen: %d", q.LogBytes())
+		}
+	}
+	got, err := q.Get(it.ID)
+	if err != nil || got.Attempts != 100 || got.Status != StatusPending {
+		t.Fatalf("Zustand nach Auto-Kompaktierung falsch: %v %+v", err, got)
+	}
+}

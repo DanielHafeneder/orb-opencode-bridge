@@ -3,6 +3,7 @@ package bridge
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateBindHost(t *testing.T) {
@@ -104,5 +105,49 @@ func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
 	if _, err := LoadConfig(); err == nil {
 		t.Fatal("LoadConfig ohne OpenCode-Passwort akzeptiert")
+	}
+}
+
+// Ressourcenbegrenzung: ungueltige Kombinationen werden abgelehnt,
+// Defaults kommen aus der Umgebung.
+func TestConfigQueueResourceLimits(t *testing.T) {
+	base := func() *Config {
+		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+	}
+	c := base()
+	c.MaxStoredQueueItems = 50 // kleiner als aktive Grenze
+	if err := c.Validate(); err == nil {
+		t.Fatal("MaxStored < MaxQueueItems akzeptiert")
+	}
+	c = base()
+	c.MaxQueueLogBytes = 1024 // zu klein
+	if err := c.Validate(); err == nil {
+		t.Fatal("zu kleine Log-Grenze akzeptiert")
+	}
+	c = base()
+	c.MaxStoredQueueItems = 20000
+	c.MaxQueueLogBytes = 64 * 1024 * 1024
+	c.DeadLetterRetention = 30 * 24 * time.Hour
+	if err := c.Validate(); err != nil {
+		t.Fatalf("gueltige Grenzen abgelehnt: %v", err)
+	}
+	t.Setenv("BRIDGE_CLAUDE_HMAC_SECRET", testSecret)
+	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
+	t.Setenv("OPENCODE_URL", "")
+	t.Setenv("BRIDGE_MAX_STORED_QUEUE_ITEMS", "12345")
+	t.Setenv("BRIDGE_MAX_QUEUE_LOG_BYTES", "33554432")
+	t.Setenv("BRIDGE_DEAD_LETTER_RETENTION_DAYS", "14")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxStoredQueueItems != 12345 || cfg.MaxQueueLogBytes != 33554432 {
+		t.Fatalf("Env-Grenzen falsch: %+v", cfg)
+	}
+	if cfg.DeadLetterRetention != 14*24*time.Hour {
+		t.Fatalf("Dead-Letter-Retention falsch: %v", cfg.DeadLetterRetention)
+	}
+	if cfg.NoncePath() != cfg.DBPath+".nonces.jsonl" {
+		t.Fatalf("Nonce-Pfad falsch: %s", cfg.NoncePath())
 	}
 }

@@ -47,6 +47,13 @@ type Server struct {
 }
 
 func NewServer(cfg *Config, q *Queue, client *OpenCodeClient, log *slog.Logger) *Server {
+	return NewServerWithNonceStore(cfg, q, client, log, nil)
+}
+
+// NewServerWithNonceStore: beide Rollen teilen sich die Nonce-Datei,
+// Eintraege sind per Rolle gehasht getrennt. Mit Store ueberlebt der
+// Replay-Schutz einen Neustart; ohne nur die Prozesslaufzeit.
+func NewServerWithNonceStore(cfg *Config, q *Queue, client *OpenCodeClient, log *slog.Logger, store *NonceStore) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -54,8 +61,8 @@ func NewServer(cfg *Config, q *Queue, client *OpenCodeClient, log *slog.Logger) 
 		cfg:   cfg,
 		queue: q,
 		verifiers: map[Role]*Verifier{
-			RoleClaude:   NewVerifier(RoleClaude, cfg.ClaudeSecret, cfg.ReplayWindow),
-			RoleOpenCode: NewVerifier(RoleOpenCode, cfg.OpenCodeSecret, cfg.ReplayWindow),
+			RoleClaude:   NewVerifierWithStore(RoleClaude, cfg.ClaudeSecret, cfg.ReplayWindow, store),
+			RoleOpenCode: NewVerifierWithStore(RoleOpenCode, cfg.OpenCodeSecret, cfg.ReplayWindow, store),
 		},
 		client:  client,
 		log:     log,

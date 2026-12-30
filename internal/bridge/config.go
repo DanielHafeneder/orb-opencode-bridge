@@ -23,12 +23,21 @@ type Config struct {
 	OpenCodeUser   string
 	OpenCodePass   string
 	MaxBodyBytes   int64
-	MaxQueueItems  int
-	MaxAttempts    int
-	ReplayWindow   time.Duration
-	RatePerMinute  int
-	WorkerInterval time.Duration
-	OpenCodeWait   bool // synchron zustellen statt Worker
+	MaxQueueItems  int // aktive (pending+claimed) Items
+	// Ressourcenbegrenzung der Queue (Review e05b94b): Gesamtzahl
+	// gespeicherter Items inkl. done/delivered/dead, maximale
+	// Log-Dateigroesse und Aufbewahrung fuer Dead-Letter bzw.
+	// erledigte Eintraege. 0 = Standardwert (siehe Validate/Queue).
+	MaxStoredQueueItems int
+	MaxQueueLogBytes    int64
+	DeadLetterRetention time.Duration
+	DoneRetention       time.Duration
+	NonceDBPath         string // leer = neben BRIDGE_DB abgeleitet
+	MaxAttempts         int
+	ReplayWindow        time.Duration
+	RatePerMinute       int
+	WorkerInterval      time.Duration
+	OpenCodeWait        bool // synchron zustellen statt Worker
 }
 
 func envOr(key, def string) string {
@@ -71,22 +80,43 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxStored, err := envInt("BRIDGE_MAX_STORED_QUEUE_ITEMS", 20000)
+	if err != nil {
+		return nil, err
+	}
+	maxLogBytes, err := envInt("BRIDGE_MAX_QUEUE_LOG_BYTES", 64*1024*1024)
+	if err != nil {
+		return nil, err
+	}
+	deadDays, err := envInt("BRIDGE_DEAD_LETTER_RETENTION_DAYS", 30)
+	if err != nil {
+		return nil, err
+	}
+	doneDays, err := envInt("BRIDGE_DONE_RETENTION_DAYS", 7)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &Config{
-		Host:           envOr("BRIDGE_HOST", "127.0.0.1"),
-		Port:           port,
-		ClaudeSecret:   os.Getenv("BRIDGE_CLAUDE_HMAC_SECRET"),
-		OpenCodeSecret: os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
-		DBPath:         envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
-		OpenCodeURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
-		OpenCodeUser:   envOr("OPENCODE_SERVER_USERNAME", "opencode"),
-		OpenCodePass:   os.Getenv("OPENCODE_SERVER_PASSWORD"),
-		MaxBodyBytes:   int64(maxBody),
-		MaxQueueItems:  maxItems,
-		MaxAttempts:    maxAttempts,
-		ReplayWindow:   5 * time.Minute,
-		RatePerMinute:  rate,
-		WorkerInterval: 2 * time.Second,
-		OpenCodeWait:   os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
+		Host:                envOr("BRIDGE_HOST", "127.0.0.1"),
+		Port:                port,
+		ClaudeSecret:        os.Getenv("BRIDGE_CLAUDE_HMAC_SECRET"),
+		OpenCodeSecret:      os.Getenv("BRIDGE_OPENCODE_HMAC_SECRET"),
+		DBPath:              envOr("BRIDGE_DB", "/data/bridge-queue.jsonl"),
+		OpenCodeURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OPENCODE_URL")), "/"),
+		OpenCodeUser:        envOr("OPENCODE_SERVER_USERNAME", "opencode"),
+		OpenCodePass:        os.Getenv("OPENCODE_SERVER_PASSWORD"),
+		MaxBodyBytes:        int64(maxBody),
+		MaxQueueItems:       maxItems,
+		MaxStoredQueueItems: maxStored,
+		MaxQueueLogBytes:    int64(maxLogBytes),
+		DeadLetterRetention: time.Duration(deadDays) * 24 * time.Hour,
+		DoneRetention:       time.Duration(doneDays) * 24 * time.Hour,
+		NonceDBPath:         strings.TrimSpace(os.Getenv("BRIDGE_NONCE_DB")),
+		MaxAttempts:         maxAttempts,
+		ReplayWindow:        5 * time.Minute,
+		RatePerMinute:       rate,
+		WorkerInterval:      2 * time.Second,
+		OpenCodeWait:        os.Getenv("BRIDGE_OPENCODE_WAIT") == "1",
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -112,6 +142,25 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxQueueItems < 1 || c.MaxQueueItems > 100000 {
 		return fmt.Errorf("BRIDGE_MAX_QUEUE_ITEMS ausserhalb 1..100000: %d", c.MaxQueueItems)
+	}
+	// 0 bedeutet Standardwert; negative oder absurde Werte sind Fehler.
+	if c.MaxStoredQueueItems < 0 || c.MaxStoredQueueItems > 1000000 {
+		return fmt.Errorf("BRIDGE_MAX_STORED_QUEUE_ITEMS ausserhalb 0..1000000: %d", c.MaxStoredQueueItems)
+	}
+	if c.MaxStoredQueueItems > 0 && c.MaxStoredQueueItems < c.MaxQueueItems {
+		return errors.New("BRIDGE_MAX_STORED_QUEUE_ITEMS muss >= BRIDGE_MAX_QUEUE_ITEMS sein (Gesamtgrenze inkl. erledigter/dead Items)")
+	}
+	if c.MaxQueueLogBytes < 0 || c.MaxQueueLogBytes > 4*1024*1024*1024 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_LOG_BYTES ausserhalb 0..4GiB: %d", c.MaxQueueLogBytes)
+	}
+	if c.MaxQueueLogBytes > 0 && c.MaxQueueLogBytes < 16*1024 {
+		return fmt.Errorf("BRIDGE_MAX_QUEUE_LOG_BYTES zu klein (mind. 16KiB): %d", c.MaxQueueLogBytes)
+	}
+	if c.DeadLetterRetention < 0 || c.DeadLetterRetention > 3650*24*time.Hour {
+		return errors.New("BRIDGE_DEAD_LETTER_RETENTION_DAYS ausserhalb 0..3650")
+	}
+	if c.DoneRetention < 0 || c.DoneRetention > 3650*24*time.Hour {
+		return errors.New("BRIDGE_DONE_RETENTION_DAYS ausserhalb 0..3650")
 	}
 	if c.MaxAttempts < 1 || c.MaxAttempts > 20 {
 		return fmt.Errorf("BRIDGE_MAX_ATTEMPTS ausserhalb 1..20: %d", c.MaxAttempts)
@@ -177,6 +226,31 @@ func ValidateBindHost(host string) error {
 		return nil
 	}
 	return fmt.Errorf("BRIDGE_HOST %s ist kein Loopback (nur 127.0.0.1/::1/localhost; Tailnet via Tailscale Serve)", host)
+}
+
+// QueueOptions liefert die Ressourcenbegrenzung der Queue mit
+// Standardwerten fuer nicht gesetzte (0-)Felder.
+func (c *Config) QueueOptions() QueueOptions {
+	return QueueOptions{
+		MaxActiveItems:      c.MaxQueueItems,
+		MaxStoredItems:      c.MaxStoredQueueItems,
+		MaxLogBytes:         c.MaxQueueLogBytes,
+		DeadLetterRetention: c.DeadLetterRetention,
+		DoneRetention:       c.DoneRetention,
+	}
+}
+
+// NoncePath: persistente Nonce-Datei. Standard ist neben der
+// Queue-Datei im selben dedizierten Volume; bei :memory:-Queue
+// gibt es keine Persistenz (nur Tests).
+func (c *Config) NoncePath() string {
+	if c.NonceDBPath != "" {
+		return c.NonceDBPath
+	}
+	if c.DBPath == "" || c.DBPath == ":memory:" {
+		return ":memory:"
+	}
+	return c.DBPath + ".nonces.jsonl"
 }
 
 func (c *Config) Addr() string {

@@ -166,14 +166,21 @@ func (c *OpenCodeClient) Prompt(ctx context.Context, text, sessionID string) (*P
 			SessionID string `json:"sessionID"`
 		}
 		if err := json.Unmarshal(raw, &s); err != nil {
-			return nil, fmt.Errorf("Session-Antwort lesen: %w", err)
+			// Generisch, ohne Response-Body (koennte Prompt-Inhalte
+			// oder interne Details enthalten).
+			return nil, errors.New("Session-Antwort ungueltig")
 		}
 		sessionID = s.ID
 		if sessionID == "" {
 			sessionID = s.SessionID
 		}
 		if sessionID == "" {
-			return nil, fmt.Errorf("Session-Antwort ohne ID: %s", string(raw))
+			return nil, errors.New("Session-Antwort ohne ID")
+		}
+		// Von OpenCode gelieferte ID vor jeder Weiterverwendung
+		// (URL-Pfad, Queue, Rueckgabe an Muse) strikt validieren.
+		if !sessionPattern.MatchString(sessionID) {
+			return nil, errors.New("Session-Antwort mit ungueltiger ID")
 		}
 	}
 	path := "/session/" + url.PathEscape(sessionID) + "/message"

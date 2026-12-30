@@ -143,3 +143,52 @@ func TestOpenCodeSessionWithoutID(t *testing.T) {
 		t.Fatalf("erwartet ID-Fehler, bekam %v", err)
 	}
 }
+
+// Session-Antwort ohne ID: Fehlermeldung darf den rohen Response-Body
+// nicht enthalten (Marker darf nirgends auftauchen).
+func TestOpenCodeSessionWithoutIDDoesNotLeakBody(t *testing.T) {
+	const marker = "GEHEIMER-RESPONSE-MARKER-12345"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"fehler":"` + marker + `"}`))
+	}))
+	defer ts.Close()
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c.MaxRetries = 0
+	_, err := c.Prompt(context.Background(), "hi", "")
+	if err == nil {
+		t.Fatal("Session ohne ID akzeptiert")
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Fatalf("Response-Body in Fehlermeldung: %v", err)
+	}
+}
+
+// Von OpenCode gelieferte Session-ID wird mit sessionPattern
+// validiert, bevor sie in URL/Queue/Rueckgabe verwendet wird.
+func TestOpenCodeInvalidSessionIDRejected(t *testing.T) {
+	for _, badID := range []string{"../etc/passwd", "id mit leerzeichen", "id/slash", strings.Repeat("a", 129), "id?query=1"} {
+		var msgCalls atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"id":"` + badID + `"}`))
+		})
+		mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+			msgCalls.Add(1)
+			w.Write([]byte(`{}`))
+		})
+		ts := httptest.NewServer(mux)
+		c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+		c.MaxRetries = 0
+		_, err := c.Prompt(context.Background(), "hi", "")
+		ts.Close()
+		if err == nil {
+			t.Fatalf("ungueltige Session-ID %q akzeptiert", badID)
+		}
+		if strings.Contains(err.Error(), badID) {
+			t.Fatalf("Session-ID in Fehlermeldung: %v", err)
+		}
+		if msgCalls.Load() != 0 {
+			t.Fatalf("Message trotz ungueltiger Session-ID gesendet (%q)", badID)
+		}
+	}
+}

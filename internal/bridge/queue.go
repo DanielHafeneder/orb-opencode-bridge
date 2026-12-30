@@ -36,9 +36,53 @@ var (
 	ErrAlreadyDone = errors.New("Nachricht bereits erledigt")
 	ErrInvalidDir  = errors.New("ungueltige Richtung")
 	ErrQueueFull   = errors.New("Queue voll")
-	ErrDuplicate   = errors.New("Idempotenz-Schluessel bereits vorhanden")
-	ErrForbidden   = errors.New("Zugriff auf diese Queue-Richtung verboten")
+	// ErrQueueLogFull ist ein ErrQueueFull (503): Log-Grenze erreicht,
+	// Nachricht wurde NICHT angenommen und nichts still geloescht.
+	ErrQueueLogFull = fmt.Errorf("%w: Log-Dateigrenze erreicht", ErrQueueFull)
+	ErrDuplicate    = errors.New("Idempotenz-Schluessel bereits vorhanden")
+	ErrForbidden    = errors.New("Zugriff auf diese Queue-Richtung verboten")
 )
+
+// Standardwerte der Ressourcenbegrenzung (Review e05b94b).
+const (
+	DefaultMaxStoredItems      = 20000
+	DefaultMaxQueueLogBytes    = 64 * 1024 * 1024
+	DefaultDoneRetention       = 7 * 24 * time.Hour
+	DefaultDeadLetterRetention = 30 * 24 * time.Hour
+)
+
+// QueueOptions begrenzt die Queue-Ressourcen. MaxActiveItems zaehlt nur
+// pending+claimed, MaxStoredItems dagegen ALLE gespeicherten Items
+// (inkl. done/delivered/dead), MaxLogBytes die Log-Dateigroesse.
+// Done-/DeadLetterRetention steuern, ab wann erledigte bzw. dead
+// Eintraege bei der Kompaktierung entfernt werden duerfen; pending/
+// claimed werden nie entfernt. 0-Felder = Standardwerte.
+type QueueOptions struct {
+	MaxActiveItems      int
+	MaxStoredItems      int
+	MaxLogBytes         int64
+	DoneRetention       time.Duration
+	DeadLetterRetention time.Duration
+}
+
+func (o QueueOptions) withDefaults() QueueOptions {
+	if o.MaxActiveItems <= 0 {
+		o.MaxActiveItems = 10000
+	}
+	if o.MaxStoredItems <= 0 {
+		o.MaxStoredItems = DefaultMaxStoredItems
+	}
+	if o.MaxLogBytes <= 0 {
+		o.MaxLogBytes = DefaultMaxQueueLogBytes
+	}
+	if o.DoneRetention <= 0 {
+		o.DoneRetention = DefaultDoneRetention
+	}
+	if o.DeadLetterRetention <= 0 {
+		o.DeadLetterRetention = DefaultDeadLetterRetention
+	}
+	return o
+}
 
 // Item ist eine Nachricht in der Queue.
 type Item struct {
@@ -83,20 +127,22 @@ type Queue struct {
 	file     *os.File
 	items    map[string]*Item
 	byIdem   map[string]string // idempotency_key -> id
-	maxItems int
+	opts     QueueOptions
+	logBytes int64 // aktuelle Groesse des Queue-Logs
 	now      func() time.Time
 }
 
 func NewQueue(path string, maxItems int) (*Queue, error) {
-	if maxItems <= 0 {
-		maxItems = 10000
-	}
+	return NewQueueWithOptions(path, QueueOptions{MaxActiveItems: maxItems})
+}
+
+func NewQueueWithOptions(path string, opts QueueOptions) (*Queue, error) {
 	q := &Queue{
-		path:     path,
-		items:    make(map[string]*Item),
-		byIdem:   make(map[string]string),
-		maxItems: maxItems,
-		now:      time.Now,
+		path:   path,
+		items:  make(map[string]*Item),
+		byIdem: make(map[string]string),
+		opts:   opts.withDefaults(),
+		now:    time.Now,
 	}
 	if path == "" || path == ":memory:" {
 		return q, nil
@@ -114,7 +160,24 @@ func NewQueue(path string, maxItems int) (*Queue, error) {
 		return nil, fmt.Errorf("Queue oeffnen: %w", err)
 	}
 	q.file = f
+	if st, err := f.Stat(); err == nil {
+		q.logBytes = st.Size()
+	}
 	return q, nil
+}
+
+// LogBytes meldet die aktuelle Log-Groesse (Tests/Diagnose).
+func (q *Queue) LogBytes() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.logBytes
+}
+
+// StoredCount meldet die Gesamtzahl gespeicherter Items.
+func (q *Queue) StoredCount() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
 }
 
 func (q *Queue) replay() error {
@@ -309,20 +372,38 @@ func (q *Queue) apply(ev event) {
 // appendEvent schreibt ein Event und fsync't, bevor der Aufrufer eine
 // Erfolgsantwort bekommt. Caller haelt q.mu.
 func (q *Queue) appendEvent(ev event) error {
-	if q.file == nil {
-		q.apply(ev)
-		return nil
-	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
-	if _, err := q.file.Write(append(raw, '\n')); err != nil {
+	line := append(raw, '\n')
+	// Log-Wachstumsgrenze: wuerde das Event die Grenze reissen, erst
+	// kompaktieren (entfernt nur abgelaufene done/dead nach Retention
+	// und alte Event-Historie). Reicht das nicht, wird das Event
+	// abgelehnt (ErrQueueLogFull) statt still Daten zu loeschen oder
+	// die Datei unbegrenzt wachsen zu lassen. Der Aufrufer bekommt
+	// den Fehler; die Nachricht geht nicht verloren, sie wurde nur
+	// nicht angenommen bzw. ihr Zustand bleibt unveraendert.
+	if q.logBytes+int64(len(line)) > q.opts.MaxLogBytes {
+		if cerr := q.compactLocked(); cerr != nil {
+			return cerr
+		}
+		if q.logBytes+int64(len(line)) > q.opts.MaxLogBytes {
+			return ErrQueueLogFull
+		}
+	}
+	if q.file == nil {
+		q.logBytes += int64(len(line))
+		q.apply(ev)
+		return nil
+	}
+	if _, err := q.file.Write(line); err != nil {
 		return fmt.Errorf("Queue schreiben: %w", err)
 	}
 	if err := q.file.Sync(); err != nil {
 		return fmt.Errorf("Queue fsync: %w", err)
 	}
+	q.logBytes += int64(len(line))
 	q.apply(ev)
 	return nil
 }
@@ -356,14 +437,27 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 			return &cp, true, nil
 		}
 	}
-	active := 0
-	for _, it := range q.items {
-		if it.Status == StatusPending || it.Status == StatusClaimed {
-			active++
+	// Grenzen pruefen: aktiv (pending+claimed), gesamt gespeichert
+	// (inkl. done/delivered/dead) . Bei Erreichen erst kompaktieren
+	// (nur abgelaufene Eintraege nach Retention fallen raus), dann
+	// erneut pruefen. Bleibt es voll, wird die neue Nachricht mit
+	// ErrQueueFull abgelehnt; nichts wird still geloescht.
+	for attempt := 0; ; attempt++ {
+		active := 0
+		for _, it := range q.items {
+			if it.Status == StatusPending || it.Status == StatusClaimed {
+				active++
+			}
 		}
-	}
-	if active >= q.maxItems {
-		return nil, false, ErrQueueFull
+		if active < q.opts.MaxActiveItems && len(q.items) < q.opts.MaxStoredItems {
+			break
+		}
+		if attempt > 0 {
+			return nil, false, ErrQueueFull
+		}
+		if err := q.compactLocked(); err != nil {
+			return nil, false, err
+		}
 	}
 	now := q.now().UTC()
 	it := &Item{
@@ -575,61 +669,87 @@ func (q *Queue) Counts() map[string]int {
 // Compact schreibt das Log neu (nur aktuelle Zustaende als add-Events mit
 // Status). Verhindert unbegrenztes Wachstum. Sicher: erst Temp-Datei,
 // fsync, dann atomar umbenennen.
+//
+// Retention: done/delivered aelter als DoneRetention (Standard 7 Tage)
+// und dead aelter als DeadLetterRetention (Standard 30 Tage) fallen
+// heraus. pending/claimed und nicht abgelaufene Eintraege werden nie
+// entfernt; die Kompaktierung loescht also keine noch relevante
+// Nachricht stillschweigend.
 func (q *Queue) Compact() error {
-	if q.path == "" || q.path == ":memory:" {
-		return nil
-	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	tmp := q.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
+	return q.compactLocked()
+}
+
+// compactLocked: Caller haelt q.mu.
+func (q *Queue) compactLocked() error {
 	now := q.now().UTC()
 	items := make([]*Item, 0, len(q.items))
 	for _, it := range q.items {
-		// Erledigte aelter als 7 Tage fallen raus.
-		if (it.Status == StatusDone || it.Status == StatusDelivered) && now.Sub(it.UpdatedAt) > 7*24*time.Hour {
+		if (it.Status == StatusDone || it.Status == StatusDelivered) && now.Sub(it.UpdatedAt) > q.opts.DoneRetention {
+			continue
+		}
+		if it.Status == StatusDead && now.Sub(it.UpdatedAt) > q.opts.DeadLetterRetention {
 			continue
 		}
 		items = append(items, it)
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].CreatedAt.Before(items[j].CreatedAt) })
-	w := bufio.NewWriter(f)
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].CreatedAt.Equal(items[j].CreatedAt) {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].CreatedAt.Before(items[j].CreatedAt)
+	})
+	// Snapshot serialisieren; Groesse wird neue logBytes-Basis.
+	var buf bytes.Buffer
 	for _, it := range items {
 		raw, err := json.Marshal(event{Type: "add", At: now, Item: it})
 		if err != nil {
-			f.Close()
 			return err
 		}
-		if _, err := w.Write(append(raw, '\n')); err != nil {
-			f.Close()
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if q.path != "" && q.path != ":memory:" {
+		tmp := q.path + ".tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
 			return err
 		}
+		cleanup := func(err error) error {
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+		if _, err := f.Write(buf.Bytes()); err != nil {
+			return cleanup(err)
+		}
+		if err := f.Sync(); err != nil {
+			return cleanup(err)
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if q.file != nil {
+			q.file.Close()
+			q.file = nil
+		}
+		if err := os.Rename(tmp, q.path); err != nil {
+			// Altes Log wieder oeffnen, damit die Queue benutzbar bleibt.
+			if nf, oerr := os.OpenFile(q.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oerr == nil {
+				q.file = nf
+			}
+			os.Remove(tmp)
+			return err
+		}
+		nf, err := os.OpenFile(q.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		q.file = nf
 	}
-	if err := w.Flush(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if q.file != nil {
-		q.file.Close()
-	}
-	if err := os.Rename(tmp, q.path); err != nil {
-		return err
-	}
-	nf, err := os.OpenFile(q.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	q.file = nf
+	q.logBytes = int64(buf.Len())
 	// In-Memory-Zustand an die kompaktierte Menge angleichen.
 	q.items = make(map[string]*Item)
 	q.byIdem = make(map[string]string)

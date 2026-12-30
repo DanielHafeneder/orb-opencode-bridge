@@ -89,6 +89,13 @@ echo "Queue-Datei erstellt und beschrieben: OK"
 echo "== Neustart (gleicher Container, gleiches Volume) =="
 docker restart "$CONTAINER" >/dev/null
 wait_health
+# Replay derselben Nonce nach Neustart muss abgelehnt werden
+# (persistenter Nonce-Store im Volume).
+if signed_post "$OPENCODE_SECRET" /webhook/opencode \
+  "{\"kind\":\"result\",\"text\":\"$MARKER\"}" "itest-nonce-send-$$-abcdefgh" >/dev/null 2>&1; then
+  echo "FEHLER: Replay nach Neustart akzeptiert" >&2; exit 1
+fi
+echo "Replay nach Neustart abgelehnt: OK"
 OUT="$(signed_post "$CLAUDE_SECRET" /queue/claim \
   '{"direction":"to_orb"}' "itest-nonce-claim-$$-abcdefgh")"
 echo "$OUT" | grep -q "$MARKER" || { echo "FEHLER: Marker nach Neustart nicht lesbar: $OUT" >&2; exit 1; }
