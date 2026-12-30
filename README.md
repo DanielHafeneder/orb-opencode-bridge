@@ -91,8 +91,11 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   übernimmt Eigentum/Rechte beim ersten Start, sodass der Non-Root-
   Prozess (UID 65534) die Queue anlegen kann – ohne root und ohne
   offene Rechte.
-- **Netzwerk:** Bridge lauscht erzwungen nur auf Loopback `127.0.0.1:8787`
-  (anderer Host/Port = Startverweigerung). Container: `scratch`-Image ohne
+- **Netzwerk:** Bridge lauscht erzwungen nur auf Loopback. Produktion
+  fest `127.0.0.1:8787`; einzige Ausnahme ist der isolierte Docker-
+  Integrationstest auf einem dynamischen Loopback-Port 20000–29999,
+  damit er niemals mit der produktiven Bridge kollidiert (anderer
+  Host/Port = Startverweigerung). Container: `scratch`-Image ohne
   Shell, Non-Root (65534), read-only Root-FS, alle Capabilities entfernt,
   `no-new-privileges`, nur das Queue-Volume `/data` gemountet. Compose
   nutzt Host-Netzwerk, damit Loopback 8787/4096 auf dem Host gilt; kein
@@ -244,7 +247,15 @@ baut das Image, startet die Bridge mit komplett frischem benanntem
 Volume (UID 65534, read-only, `cap_drop: ALL`), sendet signiert ein
 Ergebnis, startet den Container neu und liest die Nachricht per Claim
 wieder aus – Queue-Datei erstellen, beschreiben und nach Neustart
-lesen, ohne root und ohne offene Dateirechte.
+lesen, ohne root und ohne offene Dateirechte. Er verwendet niemals
+den produktiven Port 8787, sondern einen dynamisch ermittelten freien
+Loopback-Port aus 20000–29999 (`BRIDGE_PORT` am Testcontainer, alle
+Requests/Healthchecks nur auf diese Adresse). Der Healthcheck
+verifiziert Label, Running-Status, `BRIDGE_PORT`-Env und einen
+`docker exec`-Healthcheck im Testcontainer selbst, damit ein bereits
+laufender produktiver Dienst den Test nicht bestehen lassen kann.
+Cleanup entfernt nur eigene, per Label verifizierte Testcontainer und
+Testvolumes; die Produktion wird weder gestoppt noch verändert.
 
 Abgedeckt u. a.: Queue-Gesamt-/Log-Grenzen und Retention/Kompaktierung
 ohne Datenverlust, OpenCode-Response-Bodies nie in Fehlern und
@@ -253,7 +264,7 @@ Rollen-Happy-Paths, Muse kann `to_opencode` nicht
 claimen/ack/nacken und keine OpenCode-Ereignisse fälschen, OpenCode kann
 keine Aufgaben einreichen und nichts claimen, falsche Secrets, alte
 Timestamps, Replay/Cross-Route/Legacy-Signaturen, ungültige Richtungen/
-Parameter/Felder, Config-Zwang (getrennte Secrets, Loopback 8787/4096),
+Parameter/Felder, Config-Zwang (getrennte Secrets, Loopback, Produktion 8787 bzw. Test 20000–29999, OpenCode 4096),
 Queue-Persistenz/Replay, Claim-Lease, Dead-Letter, Idempotenz,
 Worker-Zustellung + Ergebnis-Feedback, Rate-/Body-Limits, Fuzz-Seeds,
 Doppel-JSON-Ablehnung (zweiter Decode muss `io.EOF` liefern),
@@ -266,7 +277,8 @@ Siehe `.env.example`. Pflicht: `BRIDGE_MUSE_HMAC_SECRET`,
 `BRIDGE_MUSE_BEARER_TOKEN` (≥43 Zeichen Base64url/Hex, verschieden von
 beiden HMAC-Secrets und `OPENCODE_SERVER_PASSWORD`, fehlt/ungültig =
 Startverweigerung). Optional:
-`BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (fest 8787), `BRIDGE_DB`,
+`BRIDGE_HOST` (nur Loopback), `BRIDGE_PORT` (Produktion fest 8787;
+20000–29999 nur isolierter Integrationstest), `BRIDGE_DB`,
 `OPENCODE_URL` (nur `http://127.0.0.1:4096` oder leer; wenn gesetzt,
 `OPENCODE_SERVER_PASSWORD` Pflicht), `OPENCODE_SERVER_USERNAME`,
 `BRIDGE_MAX_BODY_BYTES` (≤256 KiB), `BRIDGE_MAX_QUEUE_ITEMS` (aktiv),

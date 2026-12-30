@@ -216,7 +216,7 @@ func TestInvalidDirectionsParamsAndPayloads(t *testing.T) {
 }
 
 // Config: getrennte Secrets Pflicht, OpenCode nur Loopback:4096,
-// Bridge nur Loopback:8787.
+// Bridge nur Loopback; Produktion 8787, Integrationstest 20000-29999.
 func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	base := func() *Config {
 		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret,
@@ -256,10 +256,19 @@ func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("gueltige OPENCODE_URL mit Passwort abgelehnt: %v", err)
 	}
-	c = base()
-	c.Port = 9999
-	if err := c.Validate(); err == nil {
-		t.Fatal("anderer Bridge-Port akzeptiert")
+	for _, port := range []int{4096, 9999, 19999, 30000, 0, -1} {
+		c = base()
+		c.Port = port
+		if err := c.Validate(); err == nil {
+			t.Fatalf("unzulässiger Bridge-Port %d akzeptiert", port)
+		}
+	}
+	for _, port := range []int{20000, 23456, 29999} {
+		c = base()
+		c.Port = port
+		if err := c.Validate(); err != nil {
+			t.Fatalf("Integrationstest-Port %d abgelehnt: %v", port, err)
+		}
 	}
 	c = base()
 	c.Host = "0.0.0.0"

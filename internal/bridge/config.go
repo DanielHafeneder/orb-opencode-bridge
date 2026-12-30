@@ -15,7 +15,7 @@ import (
 // Mini-PC, niemals im Repo.
 type Config struct {
 	Host            string // nur Loopback (127.0.0.1/::1/localhost)
-	Port            int    // fest 8787, nur lokal; Tailnet-Zugriff via Tailscale Serve
+	Port            int    // Produktion fest 8787; Integrationstest nur 20000-29999, immer Loopback
 	ClaudeSecret    string // HMAC-Secret der Rolle Muse (Orb)
 	MuseBearerToken string // Bearer-Token nur Muse (Secure Vault), verschieden von allen Secrets
 	OpenCodeSecret  string // HMAC-Secret der Rolle OpenCode, muss anders sein
@@ -142,8 +142,13 @@ func (c *Config) Validate() error {
 	if c.MuseBearerToken == c.ClaudeSecret || c.MuseBearerToken == c.OpenCodeSecret || (c.OpenCodePass != "" && c.MuseBearerToken == c.OpenCodePass) {
 		return errors.New("BRIDGE_MUSE_BEARER_TOKEN muss von beiden HMAC-Secrets und OPENCODE_SERVER_PASSWORD verschieden sein")
 	}
-	if c.Port != 8787 {
-		return fmt.Errorf("BRIDGE_PORT muss 8787 sein (lokaler Bridge-Port, Tailnet extern 443 via Tailscale Serve): %d", c.Port)
+	// Produktion: fest 8787 (Tailnet extern 443 via Tailscale Serve).
+	// Einzige Ausnahme ist der isolierte Docker-Integrationstest auf
+	// einem dynamischen Loopback-Port 20000-29999, damit er niemals mit
+	// der produktiven Bridge auf 8787 kollidiert. Bind bleibt in jedem
+	// Fall Loopback (ValidateBindHost), kein LAN-/Tailnet-Listener.
+	if c.Port != 8787 && (c.Port < 20000 || c.Port > 29999) {
+		return fmt.Errorf("BRIDGE_PORT muss 8787 (Produktion) oder 20000-29999 (isolierter Integrationstest, nur Loopback) sein: %d", c.Port)
 	}
 	if c.MaxBodyBytes < 1024 || c.MaxBodyBytes > 256*1024 {
 		return fmt.Errorf("BRIDGE_MAX_BODY_BYTES ausserhalb 1KiB..256KiB: %d", c.MaxBodyBytes)
