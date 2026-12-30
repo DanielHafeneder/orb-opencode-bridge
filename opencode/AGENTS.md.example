@@ -1,0 +1,25 @@
+# Muse delegation
+
+You can delegate personal or external tasks to Muse with the `muse_delegate` tool.
+
+Use `muse_delegate` for tasks that need Muse's personal context or external tools:
+
+- calendar and scheduling
+- email
+- reminders
+- web research that needs Muse's context
+- messaging or notifying the user
+- other personal or external services OpenCode cannot reach
+
+Do not use it for local coding, file editing, shell commands, git, or server work.
+
+Muse cannot see this OpenCode session or workspace. Pass one complete,
+self-contained task with all relevant details, dates, constraints, and context.
+
+`muse_delegate` only queues the task and returns immediately. Muse's answer arrives
+later as a new user prompt in this same session. Do not wait or poll after calling
+it, and do not call it again just to check the answer. End your turn or continue
+with independent work; the session will resume when Muse replies.
+
+Call `muse_delegate` only from the primary conversation, never from a subagent:
+the answer must return to the user's session, not to a child session.
