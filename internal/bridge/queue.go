@@ -118,7 +118,10 @@ func NewQueue(path string, maxItems int) (*Queue, error) {
 }
 
 func (q *Queue) replay() error {
-	f, err := os.Open(q.path)
+	// O_RDWR, weil ein Crash-Rest am Dateiende vor dem Append-Open
+	// entfernt werden muss (siehe unten). Die Queue braucht ohnehin
+	// Schreibzugriff; ein nur lesbares Log waere nicht append-faehig.
+	f, err := os.OpenFile(q.path, os.O_RDWR, 0o600)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -135,29 +138,73 @@ func (q *Queue) replay() error {
 	// beschaedigte Eintraege nicht unbemerkt verloren gehen. Die
 	// Fehlermeldung nennt nur die Zeilennummer, nie den Inhalt
 	// (koennte Prompts enthalten).
+	//
+	// validEnd ist die Byte-Position direkt hinter der letzten
+	// vollstaendig validierten, mit Newline abgeschlossenen Zeile.
+	// Ein Crash-Rest dahinter wird auf validEnd gekuerzt und
+	// synchronisiert, bevor NewQueue die Datei mit O_APPEND oeffnet.
+	// Sonst wuerden neue Events direkt an die beschaedigten Bytes
+	// angehaengt und das Log waere beim naechsten Neustart unlesbar.
+	// Vollstaendige (mit Newline abgeschlossene) beschaedigte Zeilen
+	// werden dagegen nie entfernt, sondern sind ein Startfehler.
 	r := bufio.NewReaderSize(f, 64*1024)
 	line := 0
+	var validEnd, offset int64
+	truncateCrashRest := func() error {
+		if err := f.Truncate(validEnd); err != nil {
+			return fmt.Errorf("Queue-Crash-Rest kuerzen: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("Queue-Crash-Rest fsync: %w", err)
+		}
+		return nil
+	}
 	for {
 		raw, err := readLogLine(r)
 		complete := err == nil // Zeile mit Newline abgeschlossen
 		if len(raw) > 0 {
 			line++
 			trimmed := bytes.TrimSpace(raw)
-			if len(trimmed) > 0 {
+			if len(trimmed) == 0 {
+				if complete {
+					offset += int64(len(raw))
+					validEnd = offset
+				} else if errors.Is(err, io.EOF) {
+					// Nur Whitespace ohne Newline am EOF: Crash-Rest.
+					return truncateCrashRest()
+				}
+			} else {
 				var ev event
 				if jerr := json.Unmarshal(trimmed, &ev); jerr != nil {
 					if !complete && errors.Is(err, io.EOF) {
-						return nil // abgerissene letzte Zeile
+						return truncateCrashRest() // abgerissene letzte Zeile
 					}
 					return fmt.Errorf("Queue-Log beschaedigt: Zeile %d ist kein gueltiges JSON: %w", line, jerr)
 				}
 				if verr := validateEvent(ev); verr != nil {
 					if !complete && errors.Is(err, io.EOF) {
-						return nil // abgerissene letzte Zeile
+						return truncateCrashRest() // abgerissene letzte Zeile
 					}
 					return fmt.Errorf("Queue-Log beschaedigt: Zeile %d: %w", line, verr)
 				}
 				q.apply(ev)
+				if complete {
+					offset += int64(len(raw))
+					validEnd = offset
+				} else if errors.Is(err, io.EOF) {
+					// Inhaltlich vollstaendiges Event, dem nur das
+					// abschliessende Newline fehlt: erhalten, aber
+					// Newline nachtragen und synchronisieren, damit
+					// das naechste Append nicht an dieselbe Zeile
+					// angehaengt wird.
+					if _, werr := f.WriteAt([]byte{'\n'}, offset+int64(len(raw))); werr != nil {
+						return fmt.Errorf("Queue-Log reparieren: %w", werr)
+					}
+					if serr := f.Sync(); serr != nil {
+						return fmt.Errorf("Queue-Log fsync: %w", serr)
+					}
+					return nil
+				}
 			}
 		}
 		if errors.Is(err, io.EOF) {

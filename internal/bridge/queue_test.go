@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,9 +146,71 @@ func TestQueueTornLastLineTolerated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start mit abgerissener Zeile: %v", err)
 	}
-	defer q2.Close()
 	if _, err := q2.Get(it.ID); err != nil {
 		t.Fatalf("bestaetigte Nachricht verloren: %v", err)
+	}
+	// Regression: Der Crash-Rest muss vor dem Append-Open gekuerzt
+	// worden sein. Sonst haengt das neue Event an den beschaedigten
+	// Bytes und der naechste Neustart kann das Log nicht mehr lesen.
+	it2, _, err := q2.Add(DirToOrb, "event", json.RawMessage(`{"text":"nach-crash"}`), "")
+	if err != nil {
+		t.Fatalf("Add nach Recovery: %v", err)
+	}
+	q2.Close()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"id":"halb`) {
+		t.Fatalf("Crash-Rest noch im Log: %s", raw)
+	}
+	q3, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatalf("zweiter Neustart nach Recovery+Add: %v", err)
+	}
+	defer q3.Close()
+	if _, err := q3.Get(it.ID); err != nil {
+		t.Fatalf("erste Nachricht nach zweitem Neustart verloren: %v", err)
+	}
+	if _, err := q3.Get(it2.ID); err != nil {
+		t.Fatalf("neue Nachricht nach zweitem Neustart verloren: %v", err)
+	}
+}
+
+// Inhaltlich vollstaendiges Event ohne abschliessendes Newline bleibt
+// erhalten, bekommt das Newline nachgetragen, und ein folgendes
+// Append landet auf einer eigenen Zeile (Neustart danach erfolgreich).
+func TestQueueValidLastLineWithoutNewlineRepaired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.jsonl")
+	q, _ := NewQueue(path, 100)
+	it, _, _ := q.Add(DirToOrb, "event", json.RawMessage(`{}`), "")
+	q.Close()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.TrimSuffix(raw, []byte("\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q2, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatalf("Start mit gueltiger Zeile ohne Newline: %v", err)
+	}
+	it2, _, err := q2.Add(DirToOrb, "event", json.RawMessage(`{"text":"danach"}`), "")
+	if err != nil {
+		t.Fatalf("Add nach Reparatur: %v", err)
+	}
+	q2.Close()
+	q3, err := NewQueue(path, 100)
+	if err != nil {
+		t.Fatalf("Neustart nach Reparatur+Add: %v", err)
+	}
+	defer q3.Close()
+	if _, err := q3.Get(it.ID); err != nil {
+		t.Fatalf("Event ohne Newline verloren: %v", err)
+	}
+	if _, err := q3.Get(it2.ID); err != nil {
+		t.Fatalf("Folge-Event verloren: %v", err)
 	}
 }
 
