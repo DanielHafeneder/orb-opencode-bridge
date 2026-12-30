@@ -75,8 +75,14 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   selbst zugestellt hat – keine fremden/erratenen OpenCode-Sessions.
 - **OpenCode-Anbindung:** nur `http://127.0.0.1:4096` (Loopback, Port 4096,
   kein Pfad/Query/Userinfo – sonst Startverweigerung), nur definierte
-  HTTP-API (`POST /session`, `POST /session/{id}/message` mit reinem
-  Text-Part, `GET /global/health`), keine Redirects auf fremde Hosts,
+  HTTP-API (OpenCode 2.7.0 V2: `POST /api/session` mit
+  `location.directory=/srv/opencode/workspace`,
+  `POST /api/session/{id}/prompt` mit `{"id","text"}` – nur Annahme,
+  danach Polling `GET /api/session/{id}/message` bis zum idle-Marker
+  des Turns, `GET /api/info`), keine Redirects auf fremde Hosts.
+  Die Prompt-ID ist deterministisch aus der Queue-ID abgeleitet
+  (Idempotenz), POSTs werden trotzdem nie blind wiederholt; Timeout
+  oder Fehler nach Annahme = `unknown`, manuelle Klärung.
   Passwort nur über `OPENCODE_SERVER_PASSWORD`, nie in der URL.
   Ist `OPENCODE_URL` gesetzt, ist das Passwort Pflicht: fehlend/leer
   verweigert den Start, und der Client sendet niemals ohne Basic Auth.

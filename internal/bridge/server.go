@@ -489,7 +489,7 @@ func (s *Server) deliver(ctx context.Context, item *Item) error {
 		// Kein fsync-gesichertes sending -> keinesfalls POSTen.
 		return err
 	}
-	res, err := s.client.Prompt(ctx, p.Prompt, p.SessionID)
+	res, err := s.client.Prompt(ctx, p.Prompt, p.SessionID, item.ID)
 	if err != nil {
 		if IsDeliveryUnknown(err) {
 			if merr := s.queue.MarkUnknown(item.ID, "Zustellergebnis unbekannt, manuelle Klaerung"); merr != nil {

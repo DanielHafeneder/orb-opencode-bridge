@@ -39,17 +39,26 @@ func ocClient(ts *httptest.Server) *Client { return NewClient(ts.URL, testOpenCo
 func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 	t.Helper()
 	var prompts []string
+	var lastID string
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /global/health", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"healthy":true}`))
 	})
-	mux.HandleFunc("POST /session", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"id":"sess-1"}`))
+	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":{"id":"sess-1"}}`))
 	})
-	mux.HandleFunc("POST /session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		prompts = append(prompts, string(raw))
-		w.Write([]byte(`{"info":{"id":"msg-1"},"parts":[{"type":"text","text":"fertig"}]}`))
+		var b struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &b)
+		lastID = b.ID
+		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
+	})
+	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"completed"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]},{"id":"` + lastID + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
