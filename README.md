@@ -128,8 +128,22 @@ OpenCode im Raum darf, entscheidet seine eigene Konfiguration.
   (Absturz mitten im Schreiben) wird toleriert; eine fehlerhafte Zeile
   innerhalb des Logs ist ein klarer Startfehler (Zeilennummer, kein
   Inhalt), statt stillschweigend übersprungen zu werden.
-- **At-least-once:** Claim mit Lease, Ack/Nack, Dead-Letter nach
-  `BRIDGE_MAX_ATTEMPTS` Fehlversuchen statt Endlosschleife.
+- **Fail-closed-Persistenz:** In-Memory nur bei explizit leerem Pfad
+  oder `:memory:`. Bei persistenten Pfaden führt jeder Schreib-,
+  Partial-Write-, fsync-, Rename- oder Wiederöffnungsfehler (Queue
+  und Nonce-Store) in einen dauerhaften Fehlerzustand: alle weiteren
+  Schreib-/Nonce-Operationen schlagen fehl, keine Erfolgsantwort
+  ohne gesicherte Persistenz, kein Weiterbetrieb ohne Replay-Schutz.
+  Bereits bestätigte Daten bleiben im Log und sind nach Neustart da.
+- **Zustellsemantik (keine blinden Prompt-Retries):** Nur idempotente
+  GETs werden wiederholt, POSTs (Session/Prompt) nie. Eindeutig nicht
+  zugestellt (Verbindungsaufbau fehlgeschlagen, HTTP 4xx außer 408)
+  wird per Nack erneut versucht bzw. dead-lettered. Unbekanntes
+  Ergebnis (Timeout/Verbindungsabbruch nach Senden, 408/5xx, verlorene
+  oder kaputte Antwort) heißt: Prompt wurde evtl. bereits ausgeführt,
+  Status `unknown`, **kein** automatischer Retry durch Client oder
+  Worker, manuelle Klärung nötig. Claim mit Lease, Ack/Nack,
+  Dead-Letter nach `BRIDGE_MAX_ATTEMPTS` eindeutigen Fehlversuchen.
 - **Ressourcenbegrenzung:** `BRIDGE_MAX_QUEUE_ITEMS` zählt aktive
   (pending+claimed) Items, `BRIDGE_MAX_STORED_QUEUE_ITEMS` (Standard
   20000) alle gespeicherten inkl. done/delivered/dead, und

@@ -32,12 +32,17 @@ import (
 //
 // Annahme: genau eine Bridge-Instanz pro Volume (wie bei der Queue).
 type NonceStore struct {
-	mu      sync.Mutex
-	path    string
-	file    *os.File
-	entries map[string]time.Time // hash -> Ablaufzeit
-	lines   int                  // Zeilen in der Datei (Kompaktierung)
-	now     func() time.Time
+	mu         sync.Mutex
+	path       string
+	persistent bool
+	storageErr error
+	file       logFile
+	openAppend func(string) (logFile, error)
+	openTemp   func(string) (logFile, error)
+	renameFile func(string, string) error
+	entries    map[string]time.Time // hash -> Ablaufzeit
+	lines      int                  // Zeilen in der Datei (Kompaktierung)
+	now        func() time.Time
 }
 
 type nonceRecord struct {
@@ -57,8 +62,8 @@ func nonceHash(role Role, nonce string) string {
 // Sie wurde nie bestaetigt, der zugehoerige Request bekam keine
 // Erfolgsantwort.
 func NewNonceStore(path string) (*NonceStore, error) {
-	s := &NonceStore{path: path, entries: make(map[string]time.Time), now: time.Now}
-	if path == "" || path == ":memory:" {
+	s := &NonceStore{path: path, persistent: path != "" && path != ":memory:", entries: make(map[string]time.Time), now: time.Now, openAppend: openAppendLog, openTemp: openTempLog, renameFile: os.Rename}
+	if !s.persistent {
 		return s, nil
 	}
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
@@ -69,7 +74,7 @@ func NewNonceStore(path string) (*NonceStore, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := s.openAppend(path)
 	if err != nil {
 		return nil, fmt.Errorf("Nonce-Datei oeffnen: %w", err)
 	}
@@ -166,27 +171,51 @@ func (s *NonceStore) pruneLocked(now time.Time) {
 	}
 }
 
+func (s *NonceStore) failStorage(err error) error {
+	if s.storageErr == nil {
+		s.storageErr = fmt.Errorf("persistenter Nonce-Speicher im Fehlerzustand: %v", err)
+	}
+	return s.storageErr
+}
+func (s *NonceStore) storageCheckLocked() error {
+	if s.storageErr != nil {
+		return s.storageErr
+	}
+	if s.persistent && s.file == nil {
+		return s.failStorage(errors.New("Nonce-Datei nicht offen"))
+	}
+	return nil
+}
+
 // Consume meldet seen=true, wenn die Nonce dieser Rolle bereits
 // verbraucht wurde. Sonst wird sie persistent verbraucht (append +
 // fsync), bevor der Request weiterlaeuft.
 func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (seen bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.storageCheckLocked(); err != nil {
+		return false, err
+	}
 	s.pruneLocked(now)
 	h := nonceHash(role, nonce)
 	if _, ok := s.entries[h]; ok {
 		return true, nil
 	}
-	if s.file != nil {
+	if s.persistent {
 		raw, merr := json.Marshal(nonceRecord{Hash: h, Expires: expires.Unix()})
 		if merr != nil {
 			return false, merr
 		}
-		if _, werr := s.file.Write(append(raw, '\n')); werr != nil {
-			return false, fmt.Errorf("Nonce schreiben: %w", werr)
+		line := append(raw, '\n')
+		n, werr := s.file.Write(line)
+		if werr == nil && n != len(line) {
+			werr = io.ErrShortWrite
+		}
+		if werr != nil {
+			return false, s.failStorage(fmt.Errorf("Nonce schreiben: %w", werr))
 		}
 		if serr := s.file.Sync(); serr != nil {
-			return false, fmt.Errorf("Nonce fsync: %w", serr)
+			return false, s.failStorage(fmt.Errorf("Nonce fsync: %w", serr))
 		}
 		s.lines++
 	}
@@ -194,7 +223,7 @@ func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (s
 	// Datei klein halten: Eintraege leben max. ~10 Minuten, die
 	// Rate-Limit begrenzt die Zahl. Kompaktieren, sobald die Datei
 	// deutlich mehr Zeilen als gueltige Eintraege hat.
-	if s.file != nil && s.lines > 1024 && s.lines > 2*len(s.entries) {
+	if s.persistent && s.lines > 1024 && s.lines > 2*len(s.entries) {
 		if cerr := s.compactLocked(); cerr != nil {
 			return false, cerr
 		}
@@ -205,7 +234,10 @@ func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (s
 // compactLocked schreibt nur gueltige Eintraege neu (Temp + fsync +
 // atomares Rename). Caller haelt s.mu.
 func (s *NonceStore) compactLocked() error {
-	if s.file == nil {
+	if err := s.storageCheckLocked(); err != nil {
+		return err
+	}
+	if !s.persistent {
 		return nil
 	}
 	hashes := make([]string, 0, len(s.entries))
@@ -223,16 +255,19 @@ func (s *NonceStore) compactLocked() error {
 		buf.WriteByte('\n')
 	}
 	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := s.openTemp(tmp)
 	if err != nil {
-		return err
+		return s.failStorage(err)
 	}
 	cleanup := func(err error) error {
 		f.Close()
 		os.Remove(tmp)
-		return err
+		return s.failStorage(err)
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	if n, err := f.Write(buf.Bytes()); err != nil || n != buf.Len() {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return cleanup(err)
 	}
 	if err := f.Sync(); err != nil {
@@ -240,20 +275,17 @@ func (s *NonceStore) compactLocked() error {
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
-		return err
+		return s.failStorage(err)
 	}
 	s.file.Close()
 	s.file = nil
-	if err := os.Rename(tmp, s.path); err != nil {
-		if nf, oerr := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oerr == nil {
-			s.file = nf
-		}
+	if err := s.renameFile(tmp, s.path); err != nil {
 		os.Remove(tmp)
-		return err
+		return s.failStorage(fmt.Errorf("Nonce-Snapshot umbenennen: %w", err))
 	}
-	nf, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	nf, err := s.openAppend(s.path)
 	if err != nil {
-		return err
+		return s.failStorage(fmt.Errorf("Nonce-Datei nach Kompaktierung oeffnen: %w", err))
 	}
 	s.file = nf
 	s.lines = len(hashes)
@@ -266,7 +298,13 @@ func (s *NonceStore) Close() error {
 	if s.file != nil {
 		err := s.file.Close()
 		s.file = nil
+		if s.persistent && s.storageErr == nil {
+			s.storageErr = errors.New("persistenter Nonce-Speicher im Fehlerzustand: geschlossen")
+		}
 		return err
+	}
+	if s.persistent && s.storageErr == nil {
+		s.storageErr = errors.New("persistenter Nonce-Speicher im Fehlerzustand: geschlossen")
 	}
 	return nil
 }

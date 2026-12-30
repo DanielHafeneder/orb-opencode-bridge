@@ -29,6 +29,7 @@ const (
 	StatusDone      = "done"
 	StatusDelivered = "delivered" // an OpenCode zugestellt
 	StatusDead      = "dead"      // zu viele Fehlversuche
+	StatusUnknown   = "unknown"   // Zustellergebnis unbekannt, manuelle Klaerung, kein Auto-Retry
 )
 
 var (
@@ -41,6 +42,7 @@ var (
 	ErrQueueLogFull = fmt.Errorf("%w: Log-Dateigrenze erreicht", ErrQueueFull)
 	ErrDuplicate    = errors.New("Idempotenz-Schluessel bereits vorhanden")
 	ErrForbidden    = errors.New("Zugriff auf diese Queue-Richtung verboten")
+	ErrStorage      = errors.New("persistenter Queue-Speicher im Fehlerzustand")
 )
 
 // Standardwerte der Ressourcenbegrenzung (Review e05b94b).
@@ -121,15 +123,35 @@ type event struct {
 // zwei Agenten) ist das mehr als ausreichend und deutlich robuster
 // als eine einzelne JSON-Datei, die bei jedem Schreiben komplett
 // ersetzt werden muesste.
+// logFile abstrahiert die Log-Datei (Fault-Injection in Tests).
+type logFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+func openAppendLog(path string) (logFile, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+}
+func openTempLog(path string) (logFile, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+}
+
 type Queue struct {
-	mu       sync.Mutex
-	path     string
-	file     *os.File
-	items    map[string]*Item
-	byIdem   map[string]string // idempotency_key -> id
-	opts     QueueOptions
-	logBytes int64 // aktuelle Groesse des Queue-Logs
-	now      func() time.Time
+	mu         sync.Mutex
+	path       string
+	persistent bool
+	storageErr error // dauerhafter Fehlerzustand (fail-closed)
+	file       logFile
+	// Fault-Injection-Hooks (nur Tests; Defaults in NewQueue).
+	openAppend func(string) (logFile, error)
+	openTemp   func(string) (logFile, error)
+	renameFile func(string, string) error
+	items      map[string]*Item
+	byIdem     map[string]string // idempotency_key -> id
+	opts       QueueOptions
+	logBytes   int64 // aktuelle Groesse des Queue-Logs
+	now        func() time.Time
 }
 
 func NewQueue(path string, maxItems int) (*Queue, error) {
@@ -138,13 +160,17 @@ func NewQueue(path string, maxItems int) (*Queue, error) {
 
 func NewQueueWithOptions(path string, opts QueueOptions) (*Queue, error) {
 	q := &Queue{
-		path:   path,
-		items:  make(map[string]*Item),
-		byIdem: make(map[string]string),
-		opts:   opts.withDefaults(),
-		now:    time.Now,
+		path:       path,
+		persistent: path != "" && path != ":memory:",
+		items:      make(map[string]*Item),
+		byIdem:     make(map[string]string),
+		opts:       opts.withDefaults(),
+		now:        time.Now,
+		openAppend: openAppendLog,
+		openTemp:   openTempLog,
+		renameFile: os.Rename,
 	}
-	if path == "" || path == ":memory:" {
+	if !q.persistent {
 		return q, nil
 	}
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
@@ -155,12 +181,12 @@ func NewQueueWithOptions(path string, opts QueueOptions) (*Queue, error) {
 	if err := q.replay(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := q.openAppend(path)
 	if err != nil {
 		return nil, fmt.Errorf("Queue oeffnen: %w", err)
 	}
 	q.file = f
-	if st, err := f.Stat(); err == nil {
+	if st, err := os.Stat(path); err == nil {
 		q.logBytes = st.Size()
 	}
 	return q, nil
@@ -311,7 +337,7 @@ func validateEvent(ev event) error {
 		if ev.Item.Direction != DirToOpenCode && ev.Item.Direction != DirToOrb {
 			return errors.New("add-Event mit ungueltiger Richtung")
 		}
-	case "claim", "ack", "nack", "delivered", "dead":
+	case "claim", "ack", "nack", "delivered", "dead", "unknown":
 		if ev.ID == "" {
 			return fmt.Errorf("%s-Event ohne ID", ev.Type)
 		}
@@ -358,6 +384,14 @@ func (q *Queue) apply(ev event) {
 			it.SessionID = ev.SessionID
 			it.UpdatedAt = ev.At
 		}
+	case "unknown":
+		if it := q.items[ev.ID]; it != nil {
+			it.Status = StatusUnknown
+			it.ClaimedUntil = nil
+			it.Attempts = ev.Attempts
+			it.LastError = ev.Err
+			it.UpdatedAt = ev.At
+		}
 	case "dead":
 		if it := q.items[ev.ID]; it != nil {
 			it.Status = StatusDead
@@ -369,9 +403,31 @@ func (q *Queue) apply(ev event) {
 	}
 }
 
+// failStorage versetzt persistente Queue dauerhaft in Fehlerzustand.
+// Caller haelt q.mu. Bestaetigte Daten bleiben im Log; kein In-Memory-
+// Weiterbetrieb, keine Erfolgsantwort ohne gesicherte Persistenz.
+func (q *Queue) failStorage(err error) error {
+	if q.storageErr == nil {
+		q.storageErr = fmt.Errorf("%w: %v", ErrStorage, err)
+	}
+	return q.storageErr
+}
+func (q *Queue) storageCheckLocked() error {
+	if q.storageErr != nil {
+		return q.storageErr
+	}
+	if q.persistent && q.file == nil {
+		return q.failStorage(errors.New("Log-Datei nicht offen"))
+	}
+	return nil
+}
+
 // appendEvent schreibt ein Event und fsync't, bevor der Aufrufer eine
 // Erfolgsantwort bekommt. Caller haelt q.mu.
 func (q *Queue) appendEvent(ev event) error {
+	if err := q.storageCheckLocked(); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -392,16 +448,20 @@ func (q *Queue) appendEvent(ev event) error {
 			return ErrQueueLogFull
 		}
 	}
-	if q.file == nil {
+	if !q.persistent {
 		q.logBytes += int64(len(line))
 		q.apply(ev)
 		return nil
 	}
-	if _, err := q.file.Write(line); err != nil {
-		return fmt.Errorf("Queue schreiben: %w", err)
+	n, err := q.file.Write(line)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return q.failStorage(fmt.Errorf("Queue schreiben: %w", err))
 	}
 	if err := q.file.Sync(); err != nil {
-		return fmt.Errorf("Queue fsync: %w", err)
+		return q.failStorage(fmt.Errorf("Queue fsync: %w", err))
 	}
 	q.logBytes += int64(len(line))
 	q.apply(ev)
@@ -569,7 +629,7 @@ func (q *Queue) Nack(id, errText string, maxAttempts int) (dead bool, err error)
 	if it == nil {
 		return false, ErrNotFound
 	}
-	if it.Status == StatusDone || it.Status == StatusDelivered || it.Status == StatusDead {
+	if it.Status == StatusDone || it.Status == StatusDelivered || it.Status == StatusDead || it.Status == StatusUnknown {
 		return it.Status == StatusDead, ErrAlreadyDone
 	}
 	attempts := it.Attempts + 1
@@ -641,6 +701,21 @@ func (q *Queue) MarkDelivered(id, sessionID string) error {
 	return q.appendEvent(event{Type: "delivered", At: q.now().UTC(), ID: id, SessionID: sessionID})
 }
 
+// MarkUnknown: Zustellergebnis unbekannt (Prompt evtl. ausgefuehrt).
+// Sicherer Endzustand zur manuellen Klaerung, Worker stellt nie erneut zu.
+func (q *Queue) MarkUnknown(id, errText string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	it := q.items[id]
+	if it == nil {
+		return ErrNotFound
+	}
+	if it.Status == StatusUnknown {
+		return nil
+	}
+	return q.appendEvent(event{Type: "unknown", At: q.now().UTC(), ID: id, Attempts: it.Attempts + 1, Err: errText})
+}
+
 // Get liefert eine einzelne Nachricht.
 func (q *Queue) Get(id string) (*Item, error) {
 	q.mu.Lock()
@@ -683,6 +758,9 @@ func (q *Queue) Compact() error {
 
 // compactLocked: Caller haelt q.mu.
 func (q *Queue) compactLocked() error {
+	if err := q.storageCheckLocked(); err != nil {
+		return err
+	}
 	now := q.now().UTC()
 	items := make([]*Item, 0, len(q.items))
 	for _, it := range q.items {
@@ -722,16 +800,16 @@ func (q *Queue) compactLocked() error {
 		}
 		snapshotBytes += lineBytes
 	}
-	if q.path != "" && q.path != ":memory:" {
+	if q.persistent {
 		tmp := q.path + ".tmp"
-		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		f, err := q.openTemp(tmp)
 		if err != nil {
-			return err
+			return q.failStorage(err)
 		}
 		cleanup := func(err error) error {
 			f.Close()
 			os.Remove(tmp)
-			return err
+			return q.failStorage(err)
 		}
 		// Snapshot streamend in die Temp-Datei schreiben; die
 		// Groesse ist oben bereits gegen MaxLogBytes geprueft.
@@ -756,23 +834,23 @@ func (q *Queue) compactLocked() error {
 		}
 		if err := f.Close(); err != nil {
 			os.Remove(tmp)
-			return err
+			return q.failStorage(err)
 		}
 		if q.file != nil {
 			q.file.Close()
 			q.file = nil
 		}
-		if err := os.Rename(tmp, q.path); err != nil {
-			// Altes Log wieder oeffnen, damit die Queue benutzbar bleibt.
-			if nf, oerr := os.OpenFile(q.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oerr == nil {
-				q.file = nf
-			}
+		if err := q.renameFile(tmp, q.path); err != nil {
 			os.Remove(tmp)
-			return err
+			// Fail-closed: kein Weiterbetrieb, auch wenn altes Log
+			// noch lesbar waere. Bestaetigte Daten bleiben im alten Log.
+			return q.failStorage(fmt.Errorf("Queue-Snapshot umbenennen: %w", err))
 		}
-		nf, err := os.OpenFile(q.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		nf, err := q.openAppend(q.path)
 		if err != nil {
-			return err
+			// Snapshot ist persistent, Handle nil darf nie als
+			// In-Memory interpretiert werden.
+			return q.failStorage(fmt.Errorf("Queue nach Kompaktierung oeffnen: %w", err))
 		}
 		q.file = nf
 	}
@@ -796,7 +874,13 @@ func (q *Queue) Close() error {
 	if q.file != nil {
 		err := q.file.Close()
 		q.file = nil
+		if q.persistent && q.storageErr == nil {
+			q.storageErr = fmt.Errorf("%w: geschlossen", ErrStorage)
+		}
 		return err
+	}
+	if q.persistent && q.storageErr == nil {
+		q.storageErr = fmt.Errorf("%w: geschlossen", ErrStorage)
 	}
 	return nil
 }

@@ -39,6 +39,8 @@ type Server struct {
 	log       *slog.Logger
 	limiter   *rateLimiter
 
+	deliverMu  sync.Mutex
+	unknownIDs map[string]bool // Prozess-Guard gegen Doppelzustellung
 	requests   atomic.Int64
 	rejected   atomic.Int64
 	enqueued   atomic.Int64
@@ -64,9 +66,10 @@ func NewServerWithNonceStore(cfg *Config, q *Queue, client *OpenCodeClient, log 
 			RoleClaude:   NewVerifierWithStore(RoleClaude, cfg.ClaudeSecret, cfg.ReplayWindow, store),
 			RoleOpenCode: NewVerifierWithStore(RoleOpenCode, cfg.OpenCodeSecret, cfg.ReplayWindow, store),
 		},
-		client:  client,
-		log:     log,
-		limiter: newRateLimiter(cfg.RatePerMinute),
+		client:     client,
+		unknownIDs: make(map[string]bool),
+		log:        log,
+		limiter:    newRateLimiter(cfg.RatePerMinute),
 	}
 }
 
@@ -260,8 +263,13 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 	resp := map[string]any{"queued": item.ID, "direction": DirToOpenCode, "duplicate": dup}
 	if s.cfg.OpenCodeWait && s.client != nil && !dup {
 		if err := s.deliver(r.Context(), item); err != nil {
-			resp["opencode_error"] = "Zustellung fehlgeschlagen"
-			resp["note"] = "bleibt in der Queue, Worker versucht es erneut"
+			if IsDeliveryUnknown(err) {
+				resp["opencode_error"] = "Zustellergebnis unbekannt"
+				resp["note"] = "kein automatischer Retry, manuelle Klaerung noetig (Status unknown)"
+			} else {
+				resp["opencode_error"] = "Zustellung fehlgeschlagen"
+				resp["note"] = "bleibt in der Queue, Worker versucht es erneut"
+			}
 		} else {
 			done, _ := s.queue.Get(item.ID)
 			resp["delivered"] = true
@@ -418,6 +426,17 @@ func (s *Server) handleQueueNack(w http.ResponseWriter, r *http.Request, body []
 
 // deliver stellt eine to_opencode-Nachricht an OpenCode zu.
 func (s *Server) deliver(ctx context.Context, item *Item) error {
+	s.deliverMu.Lock()
+	defer s.deliverMu.Unlock()
+	if s.unknownIDs[item.ID] {
+		return ErrDeliveryUnknown
+	}
+	if cur, err := s.queue.Get(item.ID); err == nil && (cur.Status == StatusUnknown || cur.Status == StatusDelivered || cur.Status == StatusDone) {
+		if cur.Status == StatusUnknown {
+			return ErrDeliveryUnknown
+		}
+		return nil
+	}
 	if s.client == nil {
 		return errors.New("kein OpenCode konfiguriert (OPENCODE_URL leer)")
 	}
@@ -427,10 +446,19 @@ func (s *Server) deliver(ctx context.Context, item *Item) error {
 	}
 	res, err := s.client.Prompt(ctx, p.Prompt, p.SessionID)
 	if err != nil {
+		if IsDeliveryUnknown(err) {
+			s.unknownIDs[item.ID] = true
+			if merr := s.queue.MarkUnknown(item.ID, "Zustellergebnis unbekannt, manuelle Klaerung"); merr != nil {
+				s.log.Error("Unknown-Status konnte nicht persistiert werden, Prozess-Guard aktiv", "id", item.ID, "err", merr.Error())
+			}
+		}
 		return err
 	}
 	if err := s.queue.MarkDelivered(item.ID, res.SessionID); err != nil {
-		return err
+		// Prompt wurde ausgefuehrt, Persistenz fehlgeschlagen:
+		// unbekannt behandeln, nie erneut zustellen (Prozess-Guard).
+		s.unknownIDs[item.ID] = true
+		return &DeliveryUnknownError{Cause: err}
 	}
 	s.delivered.Add(1)
 	s.log.Info("Orb -> OpenCode zugestellt", "id", item.ID, "session", res.SessionID)
@@ -481,6 +509,10 @@ func (s *Server) workerTick(ctx context.Context) {
 			continue
 		}
 		if err := s.deliver(ctx, item); err != nil {
+			if IsDeliveryUnknown(err) {
+				s.log.Error("Zustellergebnis unbekannt, kein Retry, manuelle Klaerung", "id", item.ID)
+				return
+			}
 			s.log.Warn("Zustellung fehlgeschlagen", "id", item.ID, "attempts", item.Attempts+1, "err", err.Error())
 			dead, _ := s.queue.Nack(item.ID, "Zustellung fehlgeschlagen", s.cfg.MaxAttempts)
 			if dead {
