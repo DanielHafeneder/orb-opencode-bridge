@@ -36,9 +36,9 @@ func newTestServer(t *testing.T, cfg *Config, client *OpenCodeClient) (*httptest
 // mockOpenCode simuliert `opencode serve`.
 func ocClient(ts *httptest.Server) *Client { return NewClient(ts.URL, testOpenCodeSecret) }
 
-func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
+func mockOpenCode(t *testing.T) (*httptest.Server, *[]string, *[]string) {
 	t.Helper()
-	var prompts []string
+	var prompts, sessions []string
 	var lastID string
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +46,7 @@ func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 	})
 	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		sessions = append(sessions, string(raw))
 		var b struct {
 			ID string `json:"id"`
 		}
@@ -67,7 +68,7 @@ func mockOpenCode(t *testing.T) (*httptest.Server, *[]string) {
 	})
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
-	return ts, &prompts
+	return ts, &prompts, &sessions
 }
 
 func TestHealthOpen(t *testing.T) {
@@ -126,7 +127,7 @@ func TestOpenCodeToOrbFlow(t *testing.T) {
 }
 
 func TestOrbToOpenCodeWorkerDelivery(t *testing.T) {
-	oc, prompts := mockOpenCode(t)
+	oc, prompts, _ := mockOpenCode(t)
 	cfg := testConfig()
 	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	_, q, c := newTestServer(t, cfg, client)
@@ -240,7 +241,7 @@ func TestRateLimit(t *testing.T) {
 }
 
 func TestSyncWaitDelivery(t *testing.T) {
-	oc, _ := mockOpenCode(t)
+	oc, _, _ := mockOpenCode(t)
 	cfg := testConfig()
 	cfg.OpenCodeWait = true
 	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")

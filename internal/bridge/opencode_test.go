@@ -77,9 +77,19 @@ func TestOpenCodeV2PromptCreatesSessionAndAuth(t *testing.T) {
 	if json.Unmarshal([]byte(*sessionBody), &sbody) != nil || sbody["id"] != sessionIDForQueue("queue-123") {
 		t.Fatalf("Session-ID nicht deterministisch aus Queue-ID: %s", *sessionBody)
 	}
+	if sbody["agent"] != "build" {
+		t.Fatalf("Agent muss beim Session-Create gesetzt werden: %s", *sessionBody)
+	}
+	model, ok := sbody["model"].(map[string]any)
+	if !ok || model["providerID"] != "opencode" || model["id"] != "muse-ember-1.1-free" {
+		t.Fatalf("Modell muss beim Session-Create mit API-konformen Feldern gesetzt werden: %s", *sessionBody)
+	}
 	var pb map[string]any
 	if json.Unmarshal([]byte(*promptBody), &pb) != nil || pb["text"] != "Hallo" {
 		t.Fatalf("Prompt-Body falsch: %s", *promptBody)
+	}
+	if _, exists := pb["metadata"]; exists {
+		t.Fatalf("Prompt darf Agent/Modell nicht als metadata uebergeben: %s", *promptBody)
 	}
 	if pb["id"] != promptMessageID("queue-123") {
 		t.Fatalf("Idempotenz-ID nicht deterministisch aus Queue-ID: %v", pb["id"])

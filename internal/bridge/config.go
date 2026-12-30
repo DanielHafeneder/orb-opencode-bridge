@@ -23,7 +23,7 @@ type Config struct {
 	OpenCodeURL     string // leer = nur Queue, kein Forwarding
 	OpenCodeUser    string
 	OpenCodePass    string
-	// Prompt-Metadata (Agent/Modell) wie in der OpenCode-Weboberflaeche.
+	// Agent-/Modell-Defaults fuer neu erstellte OpenCode-Sessions.
 	// Leer = Standardwerte (siehe Validate/OpenCodeClient).
 	OpenCodeDefaultAgent      string
 	OpenCodeDefaultProviderID string

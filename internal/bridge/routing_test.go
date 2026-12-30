@@ -12,58 +12,73 @@ import (
 	"time"
 )
 
-// Metadata: Standardwerte und konfigurierte Werte landen exakt in der
-// Weboberflaechen-Struktur im Prompt-Body.
-func TestPromptMetadataDefaultAndConfigured(t *testing.T) {
-	ts, _, _, promptBody := v2Mock(t, "sess-9", "ok")
+// Agent/Modell: Standardwerte und konfigurierte Werte werden beim
+// Erstellen der Session uebergeben (POST /api/session, Felder agent
+// und model{providerID,id}). Prompt-Requests enthalten keine
+// Model-Routing-Metadaten mehr.
+func TestSessionAgentModelDefaultAndConfigured(t *testing.T) {
+	ts, _, sessionBody, promptBody := v2Mock(t, "sess-9", "ok")
 	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
 	c.PollInterval = time.Millisecond
+	type sessionCreate struct {
+		Agent string `json:"agent"`
+		Model struct {
+			ProviderID string `json:"providerID"`
+			ID         string `json:"id"`
+		} `json:"model"`
+	}
+	assertPromptWithoutRoutingMetadata := func() {
+		t.Helper()
+		var pb map[string]any
+		if json.Unmarshal([]byte(*promptBody), &pb) != nil {
+			t.Fatal(*promptBody)
+		}
+		for _, key := range []string{"metadata", "agent", "model"} {
+			if _, ok := pb[key]; ok {
+				t.Fatalf("Prompt darf %q nicht zur Agent-/Modellwahl enthalten: %s", key, *promptBody)
+			}
+		}
+	}
 	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta"); err != nil {
 		t.Fatal(err)
 	}
-	var pb struct {
-		Text     string `json:"text"`
-		Metadata struct {
-			Agent string `json:"agent"`
-			Model struct {
-				ProviderID string `json:"providerID"`
-				ModelID    string `json:"modelID"`
-			} `json:"model"`
-		} `json:"metadata"`
-	}
-	if err := json.Unmarshal([]byte(*promptBody), &pb); err != nil {
+	var sb sessionCreate
+	if err := json.Unmarshal([]byte(*sessionBody), &sb); err != nil {
 		t.Fatal(err)
 	}
-	if pb.Metadata.Agent != "build" || pb.Metadata.Model.ProviderID != "opencode" || pb.Metadata.Model.ModelID != "muse-ember-1.1-free" {
-		t.Fatalf("Standard-Metadata falsch: %s", *promptBody)
+	if sb.Agent != "build" || sb.Model.ProviderID != "opencode" || sb.Model.ID != "muse-ember-1.1-free" {
+		t.Fatalf("Standard-Agent/Modell beim Session-Create falsch: %s", *sessionBody)
 	}
+	assertPromptWithoutRoutingMetadata()
 	c.Agent, c.ProviderID, c.ModelID = "plan", "anthropic", "claude-sonnet-4-5"
 	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(*promptBody), &pb); err != nil {
+	if err := json.Unmarshal([]byte(*sessionBody), &sb); err != nil {
 		t.Fatal(err)
 	}
-	if pb.Metadata.Agent != "plan" || pb.Metadata.Model.ProviderID != "anthropic" || pb.Metadata.Model.ModelID != "claude-sonnet-4-5" {
-		t.Fatalf("Konfigurierte Metadata falsch: %s", *promptBody)
+	if sb.Agent != "plan" || sb.Model.ProviderID != "anthropic" || sb.Model.ID != "claude-sonnet-4-5" {
+		t.Fatalf("Konfigurierter Agent/Modell beim Session-Create falsch: %s", *sessionBody)
 	}
-	// Bestehende Session: keine Default-Metadata, vorhandene
-	// Session-Einstellungen bleiben unangetastet.
+	assertPromptWithoutRoutingMetadata()
+	// Bestehende Session: keine neue Session (also kein Ueberschreiben
+	// von Agent/Modell) und keine Routing-Metadaten im Prompt.
 	c.Agent, c.ProviderID, c.ModelID = "build", "opencode", "muse-ember-1.1-free"
+	before := *sessionBody
 	if _, err := c.Prompt(context.Background(), "Hallo", "sess-bestehend", "q-meta-existing"); err != nil {
 		t.Fatal(err)
 	}
-	var existing map[string]any
-	if json.Unmarshal([]byte(*promptBody), &existing) != nil {
-		t.Fatal(*promptBody)
+	if *sessionBody != before {
+		t.Fatalf("bestehende Session darf nicht neu erstellt werden: %s", *sessionBody)
 	}
-	if _, ok := existing["metadata"]; ok {
-		t.Fatalf("bestehende Session mit Default-Metadata ueberschrieben: %s", *promptBody)
-	}
-	// Ungueltige Metadata wird gar nicht gesendet.
+	assertPromptWithoutRoutingMetadata()
+	// Ungueltiger Agent wird gar nicht gesendet.
 	c.Agent = "build; rm -rf"
 	if _, err := c.Prompt(context.Background(), "Hallo", "", "q-meta-3"); err == nil {
 		t.Fatal("ungueltiger Agent akzeptiert")
+	}
+	if *sessionBody != before {
+		t.Fatalf("ungueltiger Agent trotzdem gesendet: %s", *sessionBody)
 	}
 }
 
@@ -95,7 +110,7 @@ func TestConfigMetadataEnvDefaultsAndValidation(t *testing.T) {
 // Queue/Claim erhalten, Rueckantwort geht als Prompt in dieselbe
 // Session, doppelte Rueckantwort wird nicht doppelt ausgefuehrt.
 func TestOrchestratorReplyRouting(t *testing.T) {
-	oc, prompts := mockOpenCode(t)
+	oc, prompts, sessions := mockOpenCode(t)
 	cfg := testConfig()
 	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	client.PollInterval = time.Millisecond
@@ -197,6 +212,9 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	if _, ok := pb["metadata"]; ok {
 		t.Fatalf("Orchestrator-Rueckantwort darf Session-Konfiguration nicht ueberschreiben: %s", (*prompts)[0])
 	}
+	if len(*sessions) != 0 {
+		t.Fatalf("Orchestrator-Rueckantwort darf keine neue Session erstellen: %v", *sessions)
+	}
 	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
 	if len(delivered) != 1 || delivered[0].SessionID != "ses-orchestrator" {
 		t.Fatalf("Delivered-Session falsch: %+v", delivered)
@@ -216,7 +234,7 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 // Unabhaengige Muse-Auftraege bekommen verschiedene Sessions,
 // explizite bekannte Session wird fortgesetzt.
 func TestIndependentSessionsDistinct(t *testing.T) {
-	oc, prompts := mockOpenCode(t)
+	oc, prompts, sessions := mockOpenCode(t)
 	cfg := testConfig()
 	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
 	client.PollInterval = time.Millisecond
@@ -235,21 +253,44 @@ func TestIndependentSessionsDistinct(t *testing.T) {
 	if len(delivered) != 2 || delivered[0].SessionID == "" || delivered[0].SessionID == delivered[1].SessionID {
 		t.Fatalf("Sessions nicht unabhaengig: %+v", delivered)
 	}
-	// Neue Sessions erhalten Default-Metadata.
-	if len(*prompts) != 2 {
-		t.Fatalf("Prompts: %d", len(*prompts))
+	// Jede neue Session erhaelt die konfigurierten Defaults fuer
+	// Agent und Modell beim Session-Create; Prompts enthalten keine
+	// alte Model-Routing-Metadatenuebergabe mehr.
+	if len(*prompts) != 2 || len(*sessions) != 2 {
+		t.Fatalf("Prompts/Session-Creates: %d/%d", len(*prompts), len(*sessions))
+	}
+	for i, rawSession := range *sessions {
+		var sb struct {
+			ID    string `json:"id"`
+			Agent string `json:"agent"`
+			Model struct {
+				ProviderID string `json:"providerID"`
+				ID         string `json:"id"`
+			} `json:"model"`
+		}
+		if json.Unmarshal([]byte(rawSession), &sb) != nil {
+			t.Fatal(rawSession)
+		}
+		if sb.Agent != "build" || sb.Model.ProviderID != "opencode" || sb.Model.ID != "muse-ember-1.1-free" {
+			t.Fatalf("Session %d ohne korrekte Agent-/Modell-Defaults: %s", i, rawSession)
+		}
+		if sb.ID != delivered[i].SessionID {
+			t.Fatalf("Session-Create-ID %q != zugestellte Session %q", sb.ID, delivered[i].SessionID)
+		}
 	}
 	for _, rawPrompt := range *prompts {
 		var pb map[string]any
 		if json.Unmarshal([]byte(rawPrompt), &pb) != nil {
 			t.Fatal(rawPrompt)
 		}
-		if _, ok := pb["metadata"]; !ok {
-			t.Fatalf("neue Session ohne Default-Metadata: %s", rawPrompt)
+		for _, key := range []string{"metadata", "agent", "model"} {
+			if _, ok := pb[key]; ok {
+				t.Fatalf("Prompt mit alter Routing-Metadatenuebergabe %q: %s", key, rawPrompt)
+			}
 		}
 	}
-	// Explizit bekannte Session fortsetzen ist erlaubt, ohne
-	// Default-Metadata zu ueberschreiben.
+	// Explizit bekannte Session fortsetzen ist erlaubt, ohne neue
+	// Session zu erstellen oder deren Konfiguration zu ueberschreiben.
 	code, _, err := c.Do(ctx, http.MethodPost, "/webhook/orb",
 		map[string]any{"kind": "prompt", "prompt": "weiter", "session_id": delivered[0].SessionID})
 	if err != nil || code != http.StatusAccepted {
@@ -259,12 +300,17 @@ func TestIndependentSessionsDistinct(t *testing.T) {
 	if len(*prompts) != 3 {
 		t.Fatalf("Prompts nach Fortsetzung: %d", len(*prompts))
 	}
+	if len(*sessions) != 2 {
+		t.Fatalf("bestehende Session darf nicht neu erstellt werden: %v", *sessions)
+	}
 	var cont map[string]any
 	if json.Unmarshal([]byte((*prompts)[2]), &cont) != nil {
 		t.Fatal((*prompts)[2])
 	}
-	if _, ok := cont["metadata"]; ok {
-		t.Fatalf("bestehende Session mit Default-Metadata: %s", (*prompts)[2])
+	for _, key := range []string{"metadata", "agent", "model"} {
+		if _, ok := cont[key]; ok {
+			t.Fatalf("bestehende Session mit Routing-Metadaten %q: %s", key, (*prompts)[2])
+		}
 	}
 }
 
