@@ -17,7 +17,7 @@ import (
 
 // Server ist die HTTP-Schicht der Bridge.
 //
-// Rollenbasierte Berechtigungen (getrennte HMAC-Secrets, siehe auth.go):
+// Rollenbasierte Berechtigungen (getrennte HMAC-Secrets + Muse-Bearer, siehe auth.go):
 //
 //	GET  /health              offen, keine Details
 //	POST /webhook/orb         NUR Muse: Aufgabe an OpenCode
@@ -132,6 +132,33 @@ func (s *Server) auth(role Role, next authedHandler) http.HandlerFunc {
 		}
 		ts, nonce, sig := r.Header.Get(HeaderTimestamp), r.Header.Get(HeaderNonce), r.Header.Get(HeaderSignature)
 		target := r.URL.RequestURI()
+		// Bearer-Pfad (nur Muse): Authorization vorhanden => ausschliesslich
+		// Bearer pruefen, niemals auf HMAC zurueckfallen (kein Downgrade,
+		// keine gemischte Auth). Gueltiges Muse-Token auf OpenCode-Route
+		// = 403, alles andere 401. Replay-Schutz via Timestamp+Nonce
+		// (persistent verbraucht wie bei HMAC), X-Signature verboten.
+		if authVals := r.Header.Values("Authorization"); len(authVals) > 0 {
+			if len(authVals) != 1 || sig != "" || CheckBearerToken(s.cfg.MuseBearerToken, authVals[0]) != nil {
+				s.rejected.Add(1)
+				s.log.Warn("bearer auth abgelehnt", "path", r.URL.Path, "ip", clientIP(r))
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentifizierung fehlgeschlagen"})
+				return
+			}
+			if role != RoleClaude {
+				s.rejected.Add(1)
+				s.log.Warn("falsche Rolle abgelehnt", "path", r.URL.Path, "ip", clientIP(r), "rolle", string(RoleClaude))
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "Rolle darf diese Route nicht verwenden"})
+				return
+			}
+			if err := s.verifiers[RoleClaude].ConsumeNonceOnly(ts, nonce); err != nil {
+				s.rejected.Add(1)
+				s.log.Warn("bearer replay abgelehnt", "path", r.URL.Path, "ip", clientIP(r), "err", err.Error())
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentifizierung fehlgeschlagen"})
+				return
+			}
+			next(w, r, raw)
+			return
+		}
 		if err := s.verifiers[role].VerifyRequest(r.Method, target, ts, nonce, sig, raw); err != nil {
 			s.rejected.Add(1)
 			// Gueltige Signatur der falschen Rolle? Dann 403 statt 401,

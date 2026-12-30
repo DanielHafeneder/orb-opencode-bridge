@@ -8,6 +8,7 @@ import (
 )
 
 const testSecret = "claude-test-secret-mindestens-32-zeichen!!"
+const testMuseBearerToken = "muse-bearer-test-token-0123456789abcdef-XYZ_"
 const testOpenCodeSecret = "opencode-test-secret-mindestens-32-zeich!"
 
 func TestSignVerifyRoundtrip(t *testing.T) {
