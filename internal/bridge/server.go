@@ -203,10 +203,13 @@ var (
 // werden abgelehnt (kein Einschmuggeln von direction/tools/model/agent o.ae.);
 // der Worker liest ohnehin nur prompt/session_id.
 type payload struct {
-	Kind           string `json:"kind"`
-	Prompt         string `json:"prompt"`
-	Text           string `json:"text"`
-	SessionID      string `json:"session_id"`
+	Kind      string `json:"kind"`
+	Prompt    string `json:"prompt"`
+	Text      string `json:"text"`
+	SessionID string `json:"session_id"`
+	// ReplyTo (nur /webhook/orb): ID des geclaimten to_orb-Auftrags,
+	// dessen Orchestrator-Session diese Antwort fortsetzt.
+	ReplyTo        string `json:"reply_to"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -240,6 +243,9 @@ func parsePayload(body []byte) (*payload, error) {
 	if p.SessionID != "" && !sessionPattern.MatchString(p.SessionID) {
 		return nil, errors.New("session_id ungueltig")
 	}
+	if p.ReplyTo != "" && !sessionPattern.MatchString(p.ReplyTo) {
+		return nil, errors.New("reply_to ungueltig")
+	}
 	if p.IdempotencyKey != "" && !idemPattern.MatchString(p.IdempotencyKey) {
 		return nil, errors.New("idempotency_key ungueltig (max 200, A-Za-z0-9._:-)")
 	}
@@ -271,13 +277,46 @@ func (s *Server) handleOrbWebhook(w http.ResponseWriter, r *http.Request, body [
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prompt fehlt oder text nicht erlaubt"})
 		return
 	}
-	// Nur Sessions fortsetzen, die diese Bridge selbst angelegt/zuge-
-	// stellt hat; keine fremden oder erratenen OpenCode-Sessions.
-	if p.SessionID != "" && !s.queue.HasDeliveredSession(p.SessionID) {
+	// Session-Routing:
+	// - Ohne session_id: neuer unabhaengiger Auftrag, Worker legt
+	//   deterministisch eine eigene Session an (nie geteilt).
+	// - Mit session_id: bestehende Session fortsetzen, aber nur wenn
+	//   sie der Bridge bekannt ist (selbst zugestellt oder von einer
+	//   Orchestrator-Session gemeldet); keine fremden/erratenen IDs.
+	// - Mit reply_to: Rueckantwort auf einen geclaimten to_orb-Auftrag.
+	//   session_id muss exakt die Orchestrator-Session dieses Auftrags
+	//   sein; Idempotenz-Schluessel wird aus reply_to abgeleitet, damit
+	//   dieselbe Rueckantwort nie doppelt eingereiht/ausgefuehrt wird.
+	idemKey := p.IdempotencyKey
+	if p.ReplyTo != "" {
+		orig, err := s.queue.Get(p.ReplyTo)
+		if err != nil || orig.Direction != DirToOrb || (orig.Kind != "event" && orig.Kind != "result") {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "reply_to gehoert zu keinem OpenCode-Auftrag"})
+			return
+		}
+		origSession := orig.SessionID
+		if origSession == "" {
+			var op payload
+			if json.Unmarshal(orig.Payload, &op) == nil {
+				origSession = op.SessionID
+			}
+		}
+		if origSession == "" || p.SessionID != origSession {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id muss die Orchestrator-Session des reply_to-Auftrags sein"})
+			return
+		}
+		if orig.Status != StatusClaimed && orig.Status != StatusDone && orig.Status != StatusPending {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "reply_to-Auftrag ist nicht mehr beantwortbar"})
+			return
+		}
+		if idemKey == "" {
+			idemKey = "reply:" + p.ReplyTo
+		}
+	} else if p.SessionID != "" && !s.queue.HasKnownSession(p.SessionID) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "session_id gehoert zu keiner Bridge-Aufgabe"})
 		return
 	}
-	item, dup, err := s.queue.Add(DirToOpenCode, kind, json.RawMessage(body), p.IdempotencyKey)
+	item, dup, err := s.queue.Add(DirToOpenCode, kind, json.RawMessage(body), idemKey)
 	if err != nil {
 		s.queueError(w, err)
 		return
@@ -326,6 +365,13 @@ func (s *Server) handleOpenCodeWebhook(w http.ResponseWriter, r *http.Request, b
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "text fehlt oder prompt nicht erlaubt"})
 		return
 	}
+	if p.ReplyTo != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "reply_to ist nur fuer Muse-Rueckantworten erlaubt"})
+		return
+	}
+	// session_id ist die Orchestrator-Session: sie wird im Item
+	// persistiert, per Claim an Muse gegeben und von Muse per
+	// reply_to + session_id fuer die Rueckantwort verwendet.
 	item, dup, err := s.queue.Add(DirToOrb, kind, json.RawMessage(body), p.IdempotencyKey)
 	if err != nil {
 		s.queueError(w, err)
@@ -516,12 +562,16 @@ func (s *Server) deliver(ctx context.Context, item *Item) error {
 	s.log.Info("Orb -> OpenCode zugestellt", "id", item.ID, "session", res.SessionID)
 	// Antwort als Ereignis zurueck in die Orb-Queue, damit Orb das
 	// Ergebnis abholen kann, ohne synchron zu warten.
-	feedback, _ := json.Marshal(map[string]any{
+	feedbackMap := map[string]any{
 		"kind":        "opencode_result",
 		"in_reply_to": item.ID,
 		"session_id":  res.SessionID,
 		"result":      res.Result,
-	})
+	}
+	if p.ReplyTo != "" {
+		feedbackMap["reply_to"] = p.ReplyTo
+	}
+	feedback, _ := json.Marshal(feedbackMap)
 	if _, _, err := s.queue.Add(DirToOrb, "opencode_result", feedback, "result:"+item.ID); err != nil {
 		s.log.Warn("Ergebnis-Feedback konnte nicht gequeued werden", "err", err.Error())
 	}

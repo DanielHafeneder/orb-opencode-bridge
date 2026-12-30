@@ -85,6 +85,15 @@ func serve(log *slog.Logger) error {
 	var client *bridge.OpenCodeClient
 	if cfg.OpenCodeURL != "" {
 		client = bridge.NewOpenCodeClient(cfg.OpenCodeURL, cfg.OpenCodeUser, cfg.OpenCodePass)
+		if cfg.OpenCodeDefaultAgent != "" {
+			client.Agent = cfg.OpenCodeDefaultAgent
+		}
+		if cfg.OpenCodeDefaultProviderID != "" {
+			client.ProviderID = cfg.OpenCodeDefaultProviderID
+		}
+		if cfg.OpenCodeDefaultModelID != "" {
+			client.ModelID = cfg.OpenCodeDefaultModelID
+		}
 	}
 	srv := bridge.NewServerWithNonceStore(cfg, q, client, log, nonces)
 	httpSrv := &http.Server{

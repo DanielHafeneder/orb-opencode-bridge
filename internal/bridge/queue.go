@@ -101,6 +101,9 @@ type Item struct {
 	LastError      string          `json:"last_error,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	SessionID      string          `json:"session_id,omitempty"`
+	// ReplyTo: bei Muse-Rueckantworten die ID des to_orb-Auftrags,
+	// dessen Orchestrator-Session fortgesetzt wird (Korrelation).
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // event ist ein Eintrag im append-only Log. Der Zustand wird beim Start
@@ -545,8 +548,19 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 			return nil, false, err
 		}
 	}
+	// Session-Korrelation aus dem Payload uebernehmen, damit sie
+	// persistent im Item steht (Claim-Antwort, Recovery, Routing)
+	// und nicht nur im rohen Payload versteckt ist. Ungueltige/
+	// fehlende Felder bleiben leer; Validierung macht der Server.
+	var corr struct {
+		SessionID string `json:"session_id"`
+		ReplyTo   string `json:"reply_to"`
+	}
+	_ = json.Unmarshal(payload, &corr)
 	now := q.now().UTC()
 	it := &Item{
+		SessionID:      corr.SessionID,
+		ReplyTo:        corr.ReplyTo,
 		ID:             newID(),
 		Direction:      direction,
 		Kind:           kind,
@@ -714,6 +728,40 @@ func (q *Queue) HasDeliveredSession(sessionID string) bool {
 	defer q.mu.Unlock()
 	for _, it := range q.items {
 		if it.Direction == DirToOpenCode && it.Status == StatusDelivered && it.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// HasKnownSession meldet, ob die Session der Bridge bekannt ist:
+// entweder selbst an OpenCode zugestellt (Muse -> OpenCode) oder von
+// einer OpenCode-Orchestrator-Session per Webhook gemeldet
+// (OpenCode -> Muse, Payload-session_id). Nur solche Sessions darf
+// Muse fortsetzen; fremde/erratene IDs bleiben verboten. Aeltere
+// Items ohne Item.SessionID werden ueber ihr Payload erkannt.
+func (q *Queue) HasKnownSession(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, it := range q.items {
+		sid := it.SessionID
+		if sid == "" {
+			var corr struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(it.Payload, &corr)
+			sid = corr.SessionID
+		}
+		if sid != sessionID {
+			continue
+		}
+		if it.Direction == DirToOrb && (it.Kind == "event" || it.Kind == "result") {
+			return true
+		}
+		if it.Direction == DirToOpenCode && it.Status == StatusDelivered {
 			return true
 		}
 	}
