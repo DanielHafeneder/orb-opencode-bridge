@@ -15,7 +15,7 @@ Do not use this for local coding, file, shell, git, or server tasks. For an expl
 
 Muse cannot see this OpenCode session or workspace, so include all relevant details, dates, constraints, and context in the task. This tool only queues the task and returns immediately. Muse's answer arrives later as a synthetic background notice (<background-result kind="muse">) in this exact same session, not as a user prompt. Do not wait or poll after calling; finish your turn or continue with independent work. Call this tool only from the primary conversation, never from a subagent, because the answer must return to the user's session.`
 
-const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content. Mode is optional: omitted or "patch" keeps patch mode (the default); "github" dispatches a GitHub-mode task whose task is a JSON string with repo, branch, base_commit, and instructions, and Muse implements on that existing branch and returns commit_sha, branch, and message. GitHub mode requires confirm_github: true. Set confirm_github to true only after the user explicitly authorizes GitHub-mode work on the named repo/branch; it is a guardrail, not proof of authorization.
+const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content. Mode is optional: omitted or "patch" keeps patch mode (the default); "github" dispatches a GitHub-mode task whose task is a JSON string with repo, branch, base_commit, and instructions, and Muse implements on that existing branch and returns commit_sha, branch, and message. Use mode "github" only after the user explicitly authorizes GitHub-mode work on the named repo/branch; mode is the sole selector.
 
 ONLY use when the user explicitly requested Muse for this task. Never use Muse because another model failed, timed out, was rate-limited, or as an automatic fallback; keep existing OpenCode model fallback chains unchanged and never configure Muse as an OpenCode model/provider.
 
@@ -30,7 +30,7 @@ This tool returns Muse's reply directly. Use it from the explicit-only muse-deve
 
 const MUSE_DEVELOPER_INSTRUCTIONS = `You are the explicit-only Muse specialist. You are used only when the user explicitly requests Muse for this task. Never act as an automatic fallback for another agent or model, and never use Muse because a normal model failed, timed out, or was rate-limited.
 
-Patch mode is the default. Muse has no access to this workspace in patch mode. GitHub mode is supported only when the user explicitly authorizes work on the named repo/branch; only then call muse_run with mode "github", confirm_github: true, and a task JSON string containing repo, branch, base_commit, and instructions. The confirmation flag is a guardrail, not proof of authorization. Otherwise work in patch mode:
+Patch mode is the default. Muse has no access to this workspace in patch mode. GitHub mode is supported only when the user explicitly authorizes work on the named repo/branch; only then call muse_run with mode "github" and a task JSON string containing repo, branch, base_commit, and instructions. Mode is the sole selector. Otherwise work in patch mode:
 1. Gather the smallest relevant context: goal, acceptance criteria, relevant file paths, exact file contents or diff, constraints, tests, and desired output format. Do not send the whole repository.
 2. Call muse_run with a self-contained task asking Muse for a review, plan, patch, or small file content. State the expected format and constraints. Never ask Muse to push, commit, open PRs, or use GitHub automation without explicit user authorization for the named repo/branch; if the task needs GitHub and that authorization is missing, stop and ask the user.
 3. Treat Muse's response as a proposal. Inspect it against the actual workspace, apply patches or small file changes with the normal edit/write tools, and keep changes small and scoped.
@@ -39,15 +39,12 @@ Patch mode is the default. Muse has no access to this workspace in patch mode. G
 Report files changed, checks run and their results, and any remaining risks or questions.`
 
 
-function validateRunInput(task: any, mode: any, confirmGithub: any): "patch" | "github" {
+function validateRunInput(task: any, mode: any): "patch" | "github" {
   const resolved = mode ?? "patch"
   if (resolved !== "patch" && resolved !== "github") {
     throw new Error(`Invalid muse_run mode: ${String(mode)} (expected "patch" or "github")`)
   }
   if (resolved === "github") {
-    if (confirmGithub !== true) {
-      throw new Error("GitHub mode requires confirm_github: true after explicit user authorization for the named repo/branch")
-    }
     let parsed: any
     try { parsed = JSON.parse(task) } catch { throw new Error("GitHub mode task must be a JSON string with repo, branch, base_commit, and instructions") }
     for (const field of ["repo", "branch", "base_commit", "instructions"]) {
@@ -118,10 +115,10 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
       tools.add({
         name: "muse_run",
         description: RUN_DESCRIPTION,
-        input: Schema.Struct({ task: Schema.String, mode: Schema.optional(Schema.Literal("patch", "github")), confirm_github: Schema.optional(Schema.Boolean) }),
+        input: Schema.Struct({ task: Schema.String, mode: Schema.optional(Schema.Literal("patch", "github")) }),
         options: { codemode: false },
-        execute: async ({ task, mode, confirm_github }, context) => {
-          const resolvedMode = validateRunInput(task, mode, confirm_github)
+        execute: async ({ task, mode }, context) => {
+          const resolvedMode = validateRunInput(task, mode)
           const bridgeURL = resolveBridgeURL(ctx.options)
           const secret = readSecret(ctx.options)
           // Deterministic transport session ID: a retry of the same
