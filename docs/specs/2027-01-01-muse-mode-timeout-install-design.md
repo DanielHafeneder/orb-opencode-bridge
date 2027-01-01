@@ -33,7 +33,7 @@ Only explicit user authorization for the **named repository and branch** authori
 
 ### Wait timeout and cancellation
 
-Add plugin option `museRunTimeoutMs`: positive integer milliseconds, default `1800000` (30 minutes). Reject non-integers and values `<= 0` during plugin setup with a clear configuration error. This option bounds only the wait for the accepted/queued Muse task; it is separate from the existing HTTP request timeout.
+Add plugin option `museRunTimeoutMs`: integer milliseconds from `1` through `2147483647` inclusive, default `1800000` (30 minutes). Reject non-integers, values outside this range, and values above Node's single `setTimeout` maximum during plugin setup with a clear configuration error. Do not chunk or clamp larger values. This option bounds only the wait for the accepted/queued Muse task; it is separate from the existing HTTP request timeout.
 
 Start the deadline only after the bridge accepts/queues the task. On expiry, fail the tool call with a clear timeout error stating that the queued task may continue and its reply may no longer be delivered to this completed call. Caller abort stops local waiting only; it does not cancel queued work. Neither timeout nor caller abort sends a bridge cancellation or changes queue state.
 
@@ -94,7 +94,7 @@ Timeouts can leave accepted work running and can prevent its reply from reaching
 
 - Add setup/tool tests for valid GitHub serialization with fixed mode, required non-blank fields, and rejection before bridge invocation for invalid GitHub input.
 - Test GitHub-shaped rejection in patch/default and delegate modes for both `mode` values and whitespace-only strings; assert no bridge request.
-- Test configuration default `1800000`, acceptance of positive integers, and clear rejection of zero, negative, fractional, and non-numeric values.
+- Test configuration default `1800000`, acceptance of integers from `1` through `2147483647` inclusive, and clear rejection of zero, negative, fractional, non-numeric, and above-maximum values. Explicitly test that `2147483647` is accepted and `2147483648` is rejected during setup; do not chunk or clamp.
 - Use deterministic fake timers or controllable promises for timeout, caller abort, reply-before-deadline, deadline-before-reply, and reply/deadline race. Assert exactly one settlement and cleanup of timers, external abort listeners, and transport sessions. No artificial delays.
 - Keep tests proving same-identity retries deduplicate and a new tool-call identity is distinct.
 - Review README commands/guards against absent destination, unexpected symlink or target, staging/validation failure, second rename failure, and interruption. Verify cleanup is narrowly scoped and backup preservation is explicit.
@@ -105,7 +105,7 @@ Timeouts can leave accepted work running and can prevent its reply from reaching
 1. GitHub mode dispatches only a validated four-string envelope serialized with plugin-fixed `mode: "github"`; all other mode values retain existing invalid-mode rejection.
 2. Patch/default and delegate reject GitHub-shaped objects before a bridge request, irrespective of object `mode` or field whitespace.
 3. Authorization docs consistently require explicit user authorization for the named repository and branch and state that mode/instructions do not authorize.
-4. `museRunTimeoutMs` defaults to `1800000`, accepts only positive integers, and begins waiting only after bridge acceptance/queueing.
+4. `museRunTimeoutMs` defaults to `1800000`, accepts only integer milliseconds from `1` through `2147483647` inclusive, rejects larger values during setup with a clear configuration error (without chunking or clamping), and begins waiting only after bridge acceptance/queueing.
 5. Timeout and caller abort stop waiting, not queued work; timeout text explains possible continued work and lost reply delivery. Existing HTTP timeout is unchanged.
 6. Timeout/reply/abort race tests prove single settlement and no timer, listener, or transport-session leak, without clock-based delays.
 7. Identity retry/deduplication behavior remains deterministic and covered.

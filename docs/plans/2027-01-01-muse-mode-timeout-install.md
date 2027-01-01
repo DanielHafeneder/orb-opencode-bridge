@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- `museRunTimeoutMs` is a positive integer in milliseconds; default `1800000` (30 minutes).
+- `museRunTimeoutMs` is an integer from `1` through `2147483647` inclusive in milliseconds; default `1800000` (30 minutes). Reject larger values during plugin setup with a clear configuration error; do not chunk or clamp.
 - Timeout bounds only waiting for an accepted/queued Muse task and starts only after bridge acceptance/queueing; it does not change the existing HTTP request timeout.
 - Timeout and caller abort stop local waiting only; they do not cancel queued work or change queue state.
 - Preserve deterministic transport sessions, idempotency keys, structured GitHub results, and raw-response fallback.
@@ -88,14 +88,14 @@
 - Consumes: plugin option `museRunTimeoutMs`; default `1800000`.
 - Produces: a timeout around `watcher.wait()` created only after `delegateToMuse` returns accepted/queued; clear local timeout error naming the possibility that queued work continues and reply may no longer be delivered.
 
-- [ ] **Step 1: Add deterministic failing timeout tests.** Test default `1800000`; positive integer acceptance; clear setup rejection for `0`, negative, fractional, and non-numeric values. Use controllable promises/fake timers to cover reply-before-deadline, deadline-before-reply, caller abort, and reply/deadline race. Assert exactly one settlement and cleanup of timeout, external abort listener, watcher, and transport session. Verify timeout is not armed before bridge acceptance.
+- [ ] **Step 1: Add deterministic failing timeout tests.** Test default `1800000`; integer acceptance from `1` through `2147483647` inclusive; clear setup rejection for `0`, negative, fractional, non-numeric, and `2147483648` values. Explicitly assert `2147483647` is accepted and `2147483648` is rejected. Use controllable promises/fake timers to cover reply-before-deadline, deadline-before-reply, caller abort, and reply/deadline race. Assert exactly one settlement and cleanup of timeout, external abort listener, watcher, and transport session. Verify timeout is not armed before bridge acceptance.
 - [ ] **Step 2: Run focused tests and verify the new cases fail.**
 
   Run: `node --experimental-strip-types --test opencode/plugins/muse/index.test.mjs`
 
   Expected: prior tests pass; timeout/config cases fail because the option and bounded wait are not implemented. No real-time sleeps or fixed waits are used.
 
-- [ ] **Step 3: Wire and validate the option.** Add optional `museRunTimeoutMs` to plugin options, default it to `1800000`, and reject any non-integer or value `<= 0` during setup with a clear configuration error. Do not change the bridge request timeout.
+- [ ] **Step 3: Wire and validate the option.** Add optional `museRunTimeoutMs` to plugin options, default it to `1800000`, and reject non-integers or values outside `1` through `2147483647` inclusive during setup with a clear configuration error. Do not chunk or clamp values above Node's single `setTimeout` maximum. Do not change the bridge request timeout.
 - [ ] **Step 4: Implement single-settlement local waiting.** Start the deadline only after `delegateToMuse` returns its accepted/queued result. Race reply, deadline, and caller abort with one settlement guard; clean up the deadline and caller abort listener on every outcome and close the watcher/remove the deterministic transport session through existing `finally` cleanup. Timeout error must say the queued task may continue and its reply may no longer be delivered to the completed call. Caller abort must not send a bridge cancellation or alter queue state.
 - [ ] **Step 5: Verify race and idempotency behavior.** Keep/retest same-call identity retry deduplication and distinct new-call identity. Verify reply at the deadline settles once according to whichever event wins; all losing handlers are removed.
 
@@ -103,7 +103,7 @@
 
   Expected: all tests pass, including deterministic timeout/abort/race cleanup and identity tests; no timer, listener, or transport-session leak is reported.
 
-- [ ] **Step 6: Update timeout docs and commit.** Document option units, default `1800000`, positive-integer validation, distinction from HTTP timeout, post-acceptance start, and local-only abort/timeout behavior in the three docs files.
+- [ ] **Step 6: Update timeout docs and commit.** Document option units, default `1800000`, inclusive integer range `1` through `2147483647`, setup rejection above the maximum (without chunking or clamping), distinction from HTTP timeout, post-acceptance start, and local-only abort/timeout behavior in the three docs files.
 
   ```sh
   git add opencode/plugins/muse/index.ts opencode/plugins/muse/setup.ts opencode/plugins/muse/index.test.mjs opencode/plugins/muse/bridge.ts opencode/plugins/muse/bridge.test.mjs docs/configuration.md docs/architecture.md docs/development.md
