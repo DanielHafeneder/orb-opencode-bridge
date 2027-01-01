@@ -3,7 +3,7 @@
 - Date: 2027-01-01
 - Status: accepted
 - Repository: `muse-opencode-bridge` (checked out as `orb-opencode-bridge`, baseline commit `68fc120`)
-- Kind: breaking rename plus documentation restructure; no behavioural change
+- Kind: breaking rename and documentation restructure; adds GitHub mode to the OpenCode plugin. Bridge wire and auth behavior otherwise change only as specified by the rename.
 
 ## 1. Summary
 
@@ -26,6 +26,7 @@ In scope:
 3. Dead-code and test-duplication removal of section 5.
 4. English translation of all prose and runtime strings (section 6).
 5. Acceptance criteria (section 8) and test strategy (section 9).
+6. Preserve and test the installed plugin’s `muse_run` GitHub mode as defined in the addendum.
 
 Out of scope — must not change:
 
@@ -199,7 +200,7 @@ references anywhere in the repository (verified by grep for both file names).
 
 | File | Content |
 |---|---|
-| `README.md` | Four sections only: "What is it?", "How does it work?", "OpenCode install", "Muse-side setup". English, human tone (written with the humanizer skill), no ORB wording. Links to `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`; links to `opencode/AGENTS.md.example`. No duplicate security essay, no env-var reference list, no test command list, no queue/retention internals. Installation commands use `opencode/plugins/muse`, `/etc/muse`, `/etc/muse/opencode-hmac-secret`, `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`, `BRIDGE_OPENCODE_HMAC_SECRET`, and the `opencode.json` `plugins` example with package path `/srv/opencode/workspace/.opencode/plugins/muse`. |
+| `README.md` | Four sections only: "What is it?", "How does it work?", "OpenCode install", "Bridge server setup". English, human tone (written with the humanizer skill), no ORB wording. Links to `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`; links to `opencode/AGENTS.md.example`. No duplicate security essay, no env-var reference list, no test command list, no queue/retention internals. Installation commands use `opencode/plugins/muse`, `<protected-secret-directory>`, `<protected-secret-file>`, `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`, `BRIDGE_OPENCODE_HMAC_SECRET`, and the `opencode.json` `plugins` example with package path `<OpenCode workspace>/.opencode/plugins/muse`. |
 | `docs/architecture.md` | Internals moved out of README: route/role auth table; signature v2 and Muse bearer; queue, persistence, resource limits, delivery and reply semantics; session routing and synthetic replies; security boundary ("prompt ≠ sandbox") and logging rules; network, Docker and Tailscale Serve (including the `tailscale serve --bg --https=443 8787` instructions and "never funnel"). |
 | `docs/configuration.md` | Env var reference for bridge, CLI and plugin (`BRIDGE_*`, `OPENCODE_*`, `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`), defaults and validation rules; states that `.env.example` is the canonical key list. Required-vs-optional and the 32-character / 43-character / mutual-distinctness rules are listed. |
 | `docs/development.md` | Test commands (`go vet ./...`, `go test ./... -count=1`, `go test ./... -count=1 -race`, `node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs`), why `--experimental-strip-types` (Node 22 runs the `.ts` plugin sources directly), toolchain versions (Go 1.24, Node 22), `make` targets, and the Docker integration test including the note that it must be run on a Docker host. |
@@ -312,8 +313,10 @@ Rules:
 
 After the change, with equal secrets and equal payloads, the bridge produces the same HTTP
 status codes, JSON response shapes, queue states and transitions, retry/lease/dead-letter
-decision, session-routing decisions, and log redaction properties as at `68fc120`. The only
-differences are the renamed values in sections 3.1–3.2 and English text.
+decision, session-routing decisions, and log redaction properties as at `68fc120`. The bridge’s
+auth, wire, queue, and routing behavior remain unchanged apart from the specified renames and
+English text. The sole additional behavior change is the plugin’s `muse_run` mode; patch mode
+remains unchanged, and GitHub mode follows the addendum.
 
 ## 8. Acceptance criteria
 
@@ -362,6 +365,10 @@ All commands run from the repository root.
 16. Behaviour unchanged: every test from baseline still exists (only renamed/translated as
     listed in 5.3 and 6); no assertion was removed without a replacement; the marker-based
     redaction and 401/403 matrix tests are unchanged in intent.
+17. Omitted or `patch` mode preserves the patch flow; `github` mode is supported; other values are rejected.
+18. GitHub mode validates required task fields, formats valid structured results, and falls back to raw Muse output for unstructured responses.
+19. Existing correlation and cleanup behavior remains covered, and the mode adds no bridge route or auth change.
+20. GitHub mode is used only after the user explicitly authorizes work on the named repo and branch, as required by tool/agent usage instructions; this authorization is not represented by a separate API field.
 
 ## 9. Test strategy
 
@@ -419,3 +426,12 @@ These are operator steps and belong in the change description, not in code:
   host check, not of the local gate.
 - Translate German prose by meaning, not word-for-word; the humanizer pass applies to
   `README.md` and the three `docs/` files.
+
+## Addendum: GitHub mode and public plugin reuse
+
+- The repository is the source of truth for the OpenCode plugin. Keep the installed plugin’s `muse_run` GitHub-mode behavior in the repository while applying the planned Muse renames and environment-variable changes. Do not restore legacy `ORB_*` names or legacy secret fallback.
+- `muse_run` accepts an optional `mode`: omitted or `patch` uses patch mode; `github` uses GitHub mode. Reject other values. GitHub-mode task JSON includes `repo`, `branch`, `base_commit`, and `instructions`, and returns Muse’s structured commit result when valid; otherwise, return Muse’s raw response. Preserve queue correlation, cleanup, and the existing authentication protocol.
+- Use GitHub mode only after the user explicitly authorizes work on the named repo and branch, as required by tool/agent usage instructions. This is instruction-level policy, not a separate API field or runtime validation. Patch/default mode is unchanged.
+- Tests cover the default patch mode, GitHub-mode result handling, and fallback for an unstructured Muse response.
+- Public reuse is from the GitHub repository as a local OpenCode plugin directory. A package manifest or npm publication is out of scope; OpenCode can load a local plugin directory from its root `index.ts`.
+- README’s fourth section is named “Bridge server setup.” Document that `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_MUSE_BEARER_TOKEN`, and `BRIDGE_OPENCODE_HMAC_SECRET` are all required by the current bridge. Muse’s connector may authenticate with Bearer; the OpenCode plugin signs its requests with the OpenCode HMAC secret.

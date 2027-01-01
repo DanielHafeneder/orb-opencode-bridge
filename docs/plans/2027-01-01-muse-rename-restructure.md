@@ -2,9 +2,9 @@
 
 > **For agentic workers:** execute this plan via the orchestrator loop: implement → verify → `code-reviewer` → `git-expert` commit. Steps use checkbox (`- [ ]`) syntax.
 
-**Goal:** Rename every `orb` identifier, route, queue direction, role, env var, install path and hash prefix to `muse`, translate all German prose and runtime strings to English, remove the four dead symbols, and restructure the docs, with no behavioural change.
+**Goal:** Rename `orb` identifiers and related values to `muse`, translate German prose and runtime strings, remove the four dead symbols, and restructure the docs. Add `muse_run` GitHub mode while keeping patch mode unchanged; bridge auth and wire behavior stay unchanged apart from the planned breaking renames.
 
-**Architecture:** Five sequential parts, each a self-contained commit: (1) Go bridge + Go tests, (2) OpenCode plugin + plugin tests, (3) deploy/ops files, (4) docs, (5) verification gate. The wire format changes (`POST /webhook/muse`, `to_muse`, role `"muse"`, plugin hash prefixes); the maintainer upgrades bridge and plugin together. Specialists are Muse-backed and have no workspace access: each task text below is the complete instruction, including exact old→new strings and exact commands.
+**Architecture:** Completed work is recorded below for Tasks 1–3. Remaining work is ordered: (4) sync the repository plugin with approved GitHub mode and tests, (5) finalize the docs drafts, (6) final verification. The wire format changes (`POST /webhook/muse`, `to_muse`, role `"muse"`, plugin hash prefixes); the maintainer upgrades bridge and plugin together. Specialists are Muse-backed and have no workspace access: each task text below is the complete instruction, including exact old→new strings and exact commands.
 
 **Tech Stack:** Go 1.24 stdlib (no dependencies), TypeScript OpenCode 2.7.0 plugin, Node 22 test runner (`--experimental-strip-types`), Docker (Dockerfile, docker-compose.yml, integration shell script).
 
@@ -47,13 +47,16 @@ Gate notes:
 
 ### Task map
 
+Tasks 1–3 are completed in their existing commits. Tasks 4–5 are complete and reviewed. Task 6's available-environment verification is complete; race and Docker integration checks remain manual host checks because this environment lacks a C compiler/CGO and an accessible Docker daemon.
+
 | Task | Scope | Commit |
 |---|---|---|
-| 1 | Go bridge rename, English translation, dead-code removal | `refactor(go): rename bridge to Muse, translate to English, drop dead code` |
-| 2 | OpenCode plugin rename, English translation, shared fixture | `refactor(plugin): rename orb-muse plugin to muse, translate, share fixture` |
-| 3 | Deploy and ops files | `chore(ops): rename deploy files to Muse, translate comments, add plugin-test` |
-| 4 | Documentation | `docs: rewrite README, add architecture/configuration/development docs` |
-| 5 | Final verification gate | (no commit; report) |
+| 1 — completed | Go bridge rename, English translation, dead-code removal | `refactor(go): rename bridge to Muse, translate to English, drop dead code` |
+| 2 — completed | OpenCode plugin rename, English translation, shared fixture | `refactor(plugin): rename orb-muse plugin to muse, translate, share fixture`; six commits squashed by maintainer into `bbd32c5` |
+| 3 — completed | Deploy and ops files | `chore(ops): rename deploy files to Muse, translate comments, add plugin-test`; latest Task 3 commit: `0e73873889e1895d81d64056b050f1690bfe38cd` |
+| 4 — completed | Mode-only GitHub support and tests | `dc823cbe`; `13197c0`; `b722032`; `c9c85c9` |
+| 5 — completed | Finalize README and three docs from drafts | `59e33fa` |
+| 6 — completed (available environment) | Final verification gate | no commit; race and Docker integration are manual host checks |
 
 ---
 
@@ -67,7 +70,7 @@ Gate notes:
 - Consumes: baseline `68fc120`.
 - Produces (later tasks and docs rely on these exact names): module `github.com/DanielHafeneder/muse-opencode-bridge`; route `POST /webhook/muse`; handler `handleMuseWebhook`; `DirToMuse = "to_muse"`; `DirToOpenCode = "to_opencode"` (unchanged); `RoleMuse Role = "muse"`; `RoleOpenCode Role = "opencode"`; `Config.MuseSecret`; health JSON `{"ok":true,"service":"muse-opencode-bridge"}`; deterministic-ID domains `muse-bridge-session:`, `muse-bridge:`, `muse-bridge-synthetic:`; metadata `source: "muse"`; synthetic description `Muse reply (queue ID <replyTo>)`; CLI subcommand `send-muse`; test helper `testConfig()` (keeps returning `*Config` with `MuseSecret: testSecret`).
 
-- [ ] **Step 1: Verify baseline is green**
+- [x] **Step 1: Verify baseline is green**
 
 ```sh
 export PATH=/tmp/opencode/toolchain/go/bin:/tmp/opencode/toolchain/node/bin:$PATH GOCACHE=/tmp/opencode/gocache GOPATH=/tmp/opencode/gopath
@@ -77,7 +80,7 @@ go vet ./... && go test ./... -count=1 && node --experimental-strip-types --test
 
 Expected: `go vet` exits 0, `ok ... internal/bridge`, `# pass 20`, `# fail 0`. If red, stop and report.
 
-- [ ] **Step 2: Rename the Go module path**
+- [x] **Step 2: Rename the Go module path**
 
 ```sh
 sed -i 's#github.com/DanielHafeneder/orb-opencode-bridge#github.com/DanielHafeneder/muse-opencode-bridge#' go.mod
@@ -85,7 +88,7 @@ sed -i 's#github.com/DanielHafeneder/orb-opencode-bridge#github.com/DanielHafene
 
 Expected `go.mod` line 1: `module github.com/DanielHafeneder/muse-opencode-bridge`. (`main.go` import follows in Step 3.)
 
-- [ ] **Step 3: Apply the mechanical Go renames**
+- [x] **Step 3: Apply the mechanical Go renames**
 
 ```sh
 files=$(git ls-files '*.go')
@@ -121,7 +124,7 @@ sed -i 's/\bclaude\b/muse/g' internal/bridge/security_test.go
 
 Expected after these: the `Role` const block in `auth.go` reads `RoleMuse     Role = "muse"` next to `RoleOpenCode Role = "opencode"` (Step 9's `gofmt -w` fixes the padding), and `grep -n 'claude' internal/bridge/security_test.go` prints nothing.
 
-- [ ] **Step 4: Targeted edits (exact old → new)**
+- [x] **Step 4: Targeted edits (exact old → new)**
 
 | File | Old | New |
 |---|---|---|
@@ -146,7 +149,7 @@ Strings that must change in tests together with production text (spec §6):
 | `nonce_store.go` `"Nonce-Datei beschaedigt: Zeile %d"` (two occurrences, load and compact) | `"nonce file corrupted: line %d"` | none (marker assertion only) |
 | `opencode.go` `"Muse-Antwort (Queue-ID " + replyTo + ")"` | `"Muse reply (queue ID " + replyTo + ")"` | `opencode_test.go:565` `"Muse reply (queue ID orig-queue-1)"`; `routing_test.go:216` `"Muse reply (queue ID "+claim.Item.ID+")"`; shared fixture in Task 2 |
 
-- [ ] **Step 5: Delete the four dead symbols**
+- [x] **Step 5: Delete the four dead symbols**
 
 Delete these exact blocks (comment lines included):
 
@@ -213,7 +216,7 @@ func (q *Queue) Counts() map[string]int {
 
 Keep everything else. `HasKnownSession` (starts at the comment right after `HasDeliveredSession`) and `Compact` stay.
 
-- [ ] **Step 6: Inline the legacy-signature fixture in `security_test.go`**
+- [x] **Step 6: Inline the legacy-signature fixture in `security_test.go`**
 
 Add `"crypto/hmac"`, `"crypto/sha256"`, `"encoding/hex"`, `"fmt"` to the import block so it reads (alphabetical, gofmt order):
 
@@ -254,7 +257,7 @@ with:
 	mustCode(t, send(now, "nonce-http-legacy-12", "/webhook/muse", sigLegacy), http.StatusUnauthorized, "legacy signature")
 ```
 
-- [ ] **Step 7: Consolidate the four `&Config{}` literals onto `testConfig()`**
+- [x] **Step 7: Consolidate the four `&Config{}` literals onto `testConfig()`**
 
 `testConfig()` stays in `internal/bridge/server_test.go` (after Step 3 it has `MuseSecret: testSecret`). Replace the three literals in `config_test.go` and one in `security_test.go` with these exact bodies (the explicit limits preserve each test's previous values):
 
@@ -311,7 +314,7 @@ with:
 	}
 ```
 
-- [ ] **Step 8: Translate every remaining German comment, log, error and test message to English**
+- [x] **Step 8: Translate every remaining German comment, log, error and test message to English**
 
 Worklist: read the files in the workspace and enumerate the remaining German lines with the two gates from "Canonical verification snippets" using paths `main.go internal`, plus a read of every `//` comment and every user-facing string. Fix the Go sources and the test sources together so the pinned strings stay in sync.
 
@@ -357,7 +360,7 @@ Wording anchors (use these for the visible runtime strings; the rest by meaning)
 | `auth.go` validation errors (`fehlende Auth-Header`, `ungueltige Signatur`, `Request zu alt oder aus der Zukunft`, `Nonce bereits verwendet (Replay)`, `Nonce konnte nicht persistent verbraucht werden`, `Nonce ungueltig`, `ungueltiges Bearer-Token`) | `missing auth headers`, `invalid signature`, `request too old or from the future`, `nonce already used (replay)`, `nonce could not be consumed persistently`, `invalid nonce`, `invalid bearer token` |
 | `config.go` validation errors | translate by meaning, keep every env name and every numeric limit (`8787`, `20000-29999`, `32`, `43`, `4096`, `1..100000`, `0..1000000`, `0..4GiB`, `16KiB`, `1..20`, `1..10000`, `0..3650`) verbatim and keep the error that mentions `OPENCODE_SERVER_PASSWORD` naming that variable |
 
-- [ ] **Step 9: Format and verify**
+- [x] **Step 9: Format and verify**
 
 ```sh
 export PATH=/tmp/opencode/toolchain/go/bin:$PATH GOCACHE=/tmp/opencode/gocache GOPATH=/tmp/opencode/gopath
@@ -383,7 +386,7 @@ grep -rInEw 'der|die|das|und|oder|nicht|nur|muss|darf|wird|werden|ist|sind|fuer|
 
 `go test ./... -count=1 -race` is a manual host check (needs `CGO_ENABLED=1` and a C compiler; not available here).
 
-- [ ] **Step 10: Commit (git-expert)**
+- [x] **Step 10: Commit (git-expert)**
 
 ```sh
 git add go.mod main.go internal/bridge
@@ -405,14 +408,14 @@ Do not add `docs/` or `opencode/` in this commit.
 - Consumes: unchanged bridge route `POST /webhook/opencode` (Task 1 left it unchanged); Task 1 produces `source: "muse"` and description `Muse reply (queue ID <replyTo>)` so plugin and bridge agree.
 - Produces: plugin id `"muse"`, `export async function setupMuse(ctx, Schema)`, `DEFAULT_SECRET_ENV = "BRIDGE_OPENCODE_HMAC_SECRET"` (no `LEGACY_SECRET_ENV`), env `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`, hash inputs `` `muse\n...` `` and `` `muse-transport\n...` ``, unchanged transport prefix `ses_muse_`, `opencode/plugins/muse/test-fixtures.mjs` exporting `syntheticEvent(sessionID, queueID, text, metadata = {})`.
 
-- [ ] **Step 1: Move the plugin directory**
+- [x] **Step 1: Move the plugin directory**
 
 ```sh
 cd /tmp/opencode/orb-opencode-bridge
 git mv opencode/plugins/orb-muse opencode/plugins/muse
 ```
 
-- [ ] **Step 2: Mechanical renames**
+- [x] **Step 2: Mechanical renames**
 
 ```sh
 sed -i -e 's/setupOrbMuse/setupMuse/g' -e 's/"orb-muse"/"muse"/g' \
@@ -433,7 +436,7 @@ grep -rn 'orb-muse' opencode/plugins/muse
 
 Expected: the `ORB_` grep prints nothing. The `orb-muse` grep prints exactly one line, the German comment `// orb-muse-Metadaten und die Queue-ID; die Subscription wird bei` in `bridge.ts`, which Step 3 translates. The `` `orb-muse `` and `` `orb-muse-transport `` hash domains in `idempotencyKey`/`transportSessionID` become `` `muse `` / `` `muse-transport ``.
 
-- [ ] **Step 3: `bridge.ts` secrets, candidate list, error strings and comments**
+- [x] **Step 3: `bridge.ts` secrets, candidate list, error strings and comments**
 
 Replace the two-constant header (Step 2 has already turned both values into `BRIDGE_OPENCODE_HMAC_SECRET`):
 
@@ -489,7 +492,7 @@ Keep the `secretEnv` option and `const name = configuredEnv || DEFAULT_SECRET_EN
 
 Then translate the remaining German comments in `bridge.ts` and `setup.ts` (e.g. `bridge.ts`: `watchMuseReply` header block, the JSDoc on `expect`/`WatchOptions.closeTimeoutMs`, the `reply.catch` note, the buffers-before-`expect` note, the buffered-reply note, the `close()` teardown block; `setup.ts`: the `setupMuse` header comment, the transport-session comment, the subscribe-before-queueing note) by meaning. Do not change the `DELEGATE_DESCRIPTION`, `RUN_DESCRIPTION` or `MUSE_DEVELOPER_INSTRUCTIONS` text.
 
-- [ ] **Step 4: Create the shared fixture module**
+- [x] **Step 4: Create the shared fixture module**
 
 ```sh
 cat > opencode/plugins/muse/test-fixtures.mjs <<'EOF'
@@ -514,7 +517,7 @@ export function syntheticEvent(sessionID, queueID, text, metadata = {}) {
 EOF
 ```
 
-- [ ] **Step 5: Use the fixture in `bridge.test.mjs` and translate its German test text**
+- [x] **Step 5: Use the fixture in `bridge.test.mjs` and translate its German test text**
 
 Add the import after the `./bridge.ts` import block:
 
@@ -539,7 +542,7 @@ Delete the module-level `function syntheticEvent(sessionID, queueID, text, metad
 | `"gesunder Stream darf nicht auf den Timeout warten"` | `"a healthy stream must not wait for the timeout"` |
 | German comments (stuck stream, cleanup-error block) | English by meaning |
 
-- [ ] **Step 6: Use the fixture in `index.test.mjs` and translate its German text**
+- [x] **Step 6: Use the fixture in `index.test.mjs` and translate its German text**
 
 Add after the `./bridge.ts` import:
 
@@ -574,7 +577,7 @@ Then apply (old → new):
 
 Keep the static assertions matching the new source: `assert.match(src, /id:\s*"muse"/)` and `assert.match(src, /await setupMuse\(ctx, Schema\)/)` (produced by Step 2).
 
-- [ ] **Step 7: Verify**
+- [x] **Step 7: Verify**
 
 ```sh
 export PATH=/tmp/opencode/toolchain/node/bin:$PATH
@@ -589,10 +592,10 @@ Expected: `# tests 20`, `# pass 20`, `# fail 0`; grep for `orb` prints only `for
 
 Run the two German-text gates with path `opencode/plugins/muse`; expected: no output.
 
-- [ ] **Step 8: Commit (git-expert)**
+- [x] **Step 8: Commit (git-expert)**
 
 ```sh
-git add opencode/plugins/muse
+git add opencode/plugins/muse/setup.ts opencode/plugins/muse/index.test.mjs
 git commit -m "refactor(plugin): rename orb-muse plugin to muse, translate, share fixture"
 ```
 
@@ -610,7 +613,7 @@ git commit -m "refactor(plugin): rename orb-muse plugin to muse, translate, shar
 - Consumes: Task 1 output (route `/webhook/muse`, `to_muse`, `DirToMuse`, health `service: "muse-opencode-bridge"`), Task 2 output (plugin dir `opencode/plugins/muse`).
 - Produces: image/label `muse-opencode-bridge:integration-test` / `muse-opencode-bridge.integration-test`; Makefile target `plugin-test` running `node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs`; docs (Task 4) reference `make plugin-test`, `.env.example`, and the integration-test image.
 
-- [ ] **Step 1: Rename identifiers in `scripts/docker-integration-test.sh`**
+- [x] **Step 1: Rename identifiers in `scripts/docker-integration-test.sh`**
 
 ```sh
 cd /tmp/opencode/orb-opencode-bridge
@@ -623,14 +626,14 @@ sed -i -e 's/orb-opencode-bridge/muse-opencode-bridge/g' \
 
 Expected: `IMAGE="muse-opencode-bridge:integration-test"`, `TEST_LABEL="muse-opencode-bridge.integration-test"`, `MUSE_SECRET="muse-itest-secret-mindestens-32-zeichen!!"` (keep `OPENCODE_SECRET` unchanged), all label probes read `muse-opencode-bridge.integration-test`, all paths `/webhook/muse`, all directions `to_muse`.
 
-- [ ] **Step 2: Translate comments and messages in the script to English**
+- [x] **Step 2: Translate comments and messages in the script to English**
 
 Translate every German comment (header block, isolation/test notes, `choose free port`, `wait_health`, `sign_request`, `bearer_post`, `claim_id`, restart/ack/nonce notes, fail-closed notes) and every `echo`/`echo "FEHLER: ..."` message by meaning. Rules:
 - `FEHLER:` → `ERROR:`; `== ... ==` headings English (e.g. `== Build image ==`, `== Start 1 (fresh volume, UID 65534 must create the queue) ==`, `== Muse bearer: task to /webhook/muse ==`, `== Muse bearer: claim/ack for to_muse ==`, `== Restart (same container, same volume) ==`, `== Nonce file persistent in the volume (no plaintext) ==`, `== Nonce store failure: no request accepted (fail-closed, isolated) ==`, `== Check UID/permissions (compact as container user on the volume) ==`, `== Docker integration test PASSED ==`).
 - Keep every shell construct, variable, env name, port range `20000-29999`, `8787`, label, healthcheck command, `set -eu`, trap and cleanup logic unchanged. Do not add wait loops, retries or sleeps; existing readiness checks (`wait_health` on label, running state, `BRIDGE_PORT` env and in-container healthcheck) stay exactly as they are.
 - Keep the two inert test secret values (`MUSE_SECRET`, `OPENCODE_SECRET`) exactly as in Step 1.
 
-- [ ] **Step 3: Translate `Dockerfile`, `docker-compose.yml`, `.env.example`**
+- [x] **Step 3: Translate `Dockerfile`, `docker-compose.yml`, `.env.example`**
 
 - `Dockerfile`: translate the header comment, the `/data` ownership comment (contains `vorbereiten`), the CA comment, and the loopback/Host-network comment. Keep all instructions, `65534:65534`, `0700`, `BRIDGE_HOST=127.0.0.1 BRIDGE_PORT=8787 BRIDGE_DB=/data/bridge-queue.jsonl`, `EXPOSE 8787`, `HEALTHCHECK`, `ENTRYPOINT` unchanged.
 - `docker-compose.yml`: translate the host-network comment; keep `network_mode: host`, volumes, `restart`, `read_only`, `cap_drop`, `security_opt`, `tmpfs` unchanged.
@@ -648,7 +651,7 @@ Translate every German comment (header block, isolation/test notes, `choose free
   - lines 35-42: queue limits, nonce file comments (keep every key name and default value).
   Keep every key line (`BRIDGE_MUSE_HMAC_SECRET=`, `BRIDGE_OPENCODE_HMAC_SECRET=`, `BRIDGE_MUSE_BEARER_TOKEN=`, `BRIDGE_HOST=127.0.0.1`, `BRIDGE_PORT=8787`, `BRIDGE_DB=/data/bridge-queue.jsonl`, `OPENCODE_URL=http://127.0.0.1:4096`, `OPENCODE_SERVER_USERNAME=opencode`, `OPENCODE_SERVER_PASSWORD=`) and every commented-out `# KEY=value` line byte-for-byte.
 
-- [ ] **Step 4: Makefile `plugin-test` target**
+- [x] **Step 4: Makefile `plugin-test` target**
 
 Replace the `.PHONY` line and add the target:
 
@@ -663,17 +666,17 @@ plugin-test:
 
 Keep `GO ?= go` and all existing targets (`build`, `test`, `test-race`, `vet`, `fmt`, `run`, `docker-test`) unchanged.
 
-- [ ] **Step 5: `opencode/AGENTS.md.example` line 3**
+- [x] **Step 5: `opencode/AGENTS.md.example` line 3**
 
 Replace `The `orb-muse` plugin provides two explicit paths:` with `The `muse` plugin provides two explicit paths:`.
 
-- [ ] **Step 6: Delete the two orphaned root markdown files**
+- [x] **Step 6: Delete the two orphaned root markdown files**
 
 ```sh
 git rm meta_muse_spark_opencode_delegation_strategy.md opencode_codex_integration_guide.md
 ```
 
-- [ ] **Step 7: Verify**
+- [x] **Step 7: Verify**
 
 ```sh
 export PATH=/tmp/opencode/toolchain/node/bin:$PATH
@@ -697,7 +700,7 @@ grep -rInEw 'der|die|das|und|oder|nicht|nur|muss|darf|wird|werden|ist|sind|fuer|
 
 Expected: no output (`mindestens`/`zeich` inside the four test secret literals stay, by Global Constraints).
 
-- [ ] **Step 8: Commit (git-expert)**
+- [x] **Step 8: Commit (git-expert)**
 
 ```sh
 git add scripts/docker-integration-test.sh Dockerfile docker-compose.yml .env.example Makefile opencode/AGENTS.md.example
@@ -708,126 +711,164 @@ Use `git status` to confirm `.env` is absent from the staged set.
 
 ---
 
-### Task 4: Documentation
+### Task 4: Sync plugin GitHub mode and tests
 
 **Files:**
-- Rewrite: `README.md`
-- Create: `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`
-- Add (already on disk, untracked): `docs/specs/2027-01-01-muse-rename-restructure-design.md`, `docs/plans/2027-01-01-muse-rename-restructure.md`
+- Modify: `opencode/plugins/muse/setup.ts`, `opencode/plugins/muse/index.test.mjs`
+- No other files may change for the corrective step.
 
 **Interfaces:**
-- Consumes: all previous tasks' output (wire names, env names, plugin path, test commands).
-- Produces: human-readable README + three docs files. README links to docs; `docs/configuration.md` names `.env.example` as canonical key list.
+- Consumes: current `muse_run` `task` string and transport flow; existing authentication and cleanup behavior.
+- Produces: optional `mode` (`patch` by default, including when omitted; `github` selects GitHub mode); rejects other mode values. GitHub mode requires `task` to be a JSON string containing `repo`, `branch`, `base_commit`, and `instructions`. Pass GitHub mode to Muse without changing queue correlation, transport session, cleanup, bridge authentication, or the default patch task behavior.
+- A valid successful structured response is a JSON object with string fields `commit_sha`, `branch`, and `message`. Return that structured result; on any other response, return Muse’s raw response. Do not treat an error response as a successful commit result.
+- Preserve the explicit-only public-side-effect rule in the specialist instructions: GitHub mode may commit and push only when the user explicitly authorizes those actions. No public GitHub operation is implied by ordinary patch mode.
 
-- [ ] **Step 1: Rewrite `README.md` with the humanizer skill**
+- [x] **Step 1: Add mode input and exact dispatch behavior**
 
-Load `humanizer` skill (`/var/lib/opencode/.config/opencode/skills/humanizer/SKILL.md`). Write a short, human README with exactly four sections:
+Completed commit chain: `dc823cbe` (add mode), `13197c0` (temporary separate confirmation gate), `b722032` (remove gate per user decision; mode is the sole selector), and `c9c85c9` (whitespace cleanup). Final code and security reviews are clean. The direct Node plugin suite and `make plugin-test` each passed 24/24.
 
-1. **What is it?** — One paragraph: direct webhook bridge between Muse (your personal AI on WhatsApp/muse.ai) and OpenCode on your server. Loopback/Tailscale only, HMAC-signed. No Telegram, no shell access for Muse.
-2. **How does it work?** — Two directions: Muse → OpenCode (Muse sends a task, bridge delivers to `opencode serve`, result comes back as `opencode_result` in the `to_muse` queue); OpenCode → Muse (OpenCode posts result/event, Muse claims and acks). Role-based auth (Muse HMAC/bearer, OpenCode HMAC), persistent queue, synthetic replies for round-trips.
-3. **OpenCode install** — Copy `opencode/plugins/muse` to `/srv/opencode/workspace/.opencode/plugins/`, set `MUSE_BRIDGE_URL`/`MUSE_OPENCODE_SECRET_FILE`/`BRIDGE_OPENCODE_HMAC_SECRET`, add plugin entry to `opencode.json`, allow `muse-developer` subagent if you have a blanket deny, reload. Test with `muse_delegate` and `muse_run`.
-4. **Muse-side setup** — Bridge runs on your server (Docker compose, loopback 8787, Tailscale Serve `--https=443 8787`, never Funnel). Muse needs `BRIDGE_MUSE_HMAC_SECRET` (or bearer `BRIDGE_MUSE_BEARER_TOKEN`) in its Secure Vault. `BRIDGE_URL` is your Tailscale HTTPS URL. That's it.
+**Changed implementation files:** `opencode/plugins/muse/setup.ts`, `opencode/plugins/muse/index.test.mjs`.
 
-English, human tone (humanizer). No ORB wording. No duplicate security essay. Links to `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`.
+Remove `confirm_github` from schema, runtime validation, tests, and descriptions. Keep `mode: "github"` as the sole mode selector; omitted and `"patch"` retain default patch mode. Keep instruction-level requirement to use GitHub mode only after the user explicitly authorizes work on the named repo/branch. Preserve required GitHub JSON fields (`repo`, `branch`, `base_commit`, `instructions`), response formatting/raw fallback, correlation, cleanup, and auth. No docs or public-reuse wording changes.
 
-- [ ] **Step 2: Create `docs/architecture.md`**
+For GitHub mode, validate that the task string parses as JSON and contains `repo`, `branch`, `base_commit`, and `instructions`. Do not invent extra repository, branch, or commit-format restrictions. Preserve the existing transport ID, `replyResume: false`, `watcher.expect(result.queued)`, reply wait, and `finally` cleanup flow.
 
-Move the internals from the old README here: route/role auth table; signature v2 + Muse bearer; queue, persistence, resource limits, delivery and reply semantics; session routing and synthetic replies; security boundary ("prompt ≠ sandbox") and logging rules; network, Docker and Tailscale Serve (including `tailscale serve --bg --https=443 8787` and "never funnel").
+Update descriptions to describe the two modes and their explicit authorization boundary. Instructions must require explicit user authorization to work on the named repo/branch before GitHub mode; GitHub mode directs Muse to check the supplied base commit, run requested checks, and return the documented JSON response. Do not add a package manifest or npm publication instructions.
 
-- [ ] **Step 3: Create `docs/configuration.md`**
+- [x] **Step 2: Parse the successful structured response with raw fallback** (implemented in the existing Task 4 commits; retain unchanged)
 
-Env var reference for bridge, CLI and plugin (`BRIDGE_*`, `OPENCODE_*`, `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`), defaults and validation rules; states that `.env.example` is the canonical key list. Required-vs-optional and the 32-char / 43-char / mutual-distinctness rules.
+After the correlated reply arrives in GitHub mode, parse JSON and recognize success only when `commit_sha`, `branch`, and `message` are strings. Return the structured success result in the tool result. If parsing fails or the response does not satisfy that shape, return the original Muse response as raw text. Keep patch-mode result text unchanged.
 
-- [ ] **Step 4: Create `docs/development.md`**
+- [x] **Step 3: Add focused tests** (existing tests cover mode dispatch, required fields, structured result/raw fallback, cleanup, and patch behavior; correction must remove confirmation-field assertions)
 
-Test commands (`go vet ./...`, `go test ./... -count=1`, `go test ./... -count=1 -race`, `node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs`), why `--experimental-strip-types` (Node 22 runs `.ts` plugin sources directly), toolchain versions (Go 1.24, Node 22), `make` targets, Docker integration test note (must run on a Docker host).
+In `index.test.mjs`, add or adapt focused tests for:
 
-- [ ] **Step 5: Verify**
+1. Omitted `mode` and explicit `"patch"` both use patch mode and preserve current response behavior.
+2. `"github"` accepts the required JSON task fields, passes through correlated Muse flow, and returns valid `{ "commit_sha": "...", "branch": "...", "message": "..." }`.
+3. An unstructured or invalid JSON Muse reply in GitHub mode falls back to the exact raw reply.
+4. An unsupported mode and a GitHub task missing any required field are rejected without queueing.
 
-```sh
-cd /tmp/opencode/orb-opencode-bridge
-# README has exactly 4 sections, no ORB wording, links to docs/*
-grep -c '^## ' README.md   # should be 4 (or 5 counting "## What is it?")
-grep -i 'orb' README.md     # nothing
-grep -i 'muse' README.md    # present
-# docs files exist
-test -f docs/architecture.md && test -f docs/configuration.md && test -f docs/development.md && echo "docs present"
-# .env.example named as canonical
-grep -i 'canonical' docs/configuration.md && echo "canonical reference present"
-# German gates on docs
-grep -rInE 'ungueltig|gueltig|Fehler|fehlt|Zeile|Antwort|Auftrag|Anfrage|Nachricht|Zustell|abgelehnt|Rueck|Schluessel|waehrend|pruef|loesch|Zeichen|beschaedigt|drueck|moeglich|noetig|laenger|ausserhalb|verschieden|Verzeichnis|Datei|geheim|falsch|kaputt|ueber|fuer|koennen|muessen|waehlen|naechste|Versuch|Richtung|Eigentum|dauerhaft|weitergegeben|unveraendert|verweigert|erwartet|bekam|Befehl|Verwendung|Kompaktierung|laeuft|Fahre|herunter|antwortete' docs/
-grep -rInEw 'der|die|das|und|oder|nicht|nur|muss|darf|wird|werden|ist|sind|fuer|mit|von|auf|aus|bei|nach|vor|wenn|dann|noch|schon|auch|aber|jede|jeder|dieser|diese|dieses|kein|keine|soll|kann|haben|wurde|zwischen|immer|niemals|jetzt|hier|dabei|damit|deshalb|sonst|statt|bereits|unter|ohne|gegen|seit|trotz|wegen|vom|zum|zur' docs/
-```
+Retain assertions for session cleanup and result survival if cleanup fails. Do not add fixed waits, sleeps, retries, or polling loops.
 
-Expected: German gates on `docs/` print nothing; links resolve.
-
-- [ ] **Step 6: Commit (git-expert)**
+- [x] **Step 4: Remove confirmation field, verify and review**
 
 ```sh
-git add README.md docs/architecture.md docs/configuration.md docs/development.md docs/specs/2027-01-01-muse-rename-restructure-design.md docs/plans/2027-01-01-muse-rename-restructure.md
-git commit -m "docs: rewrite README, add architecture/configuration/development docs"
-```
-
----
-
-### Task 5: Final verification gate
-
-**Files:** none (verification only).
-
-- [ ] **Step 1: Full test suite**
-
-```sh
-export PATH=/tmp/opencode/toolchain/go/bin:/tmp/opencode/toolchain/node/bin:$PATH GOCACHE=/tmp/opencode/gocache GOPATH=/tmp/opencode/gopath
-cd /tmp/opencode/orb-opencode-bridge
-go vet ./...
-go test ./... -count=1
 node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs
 make plugin-test
 ```
 
-Expected: `go vet` exits 0; `go test` passes; node tests print `# tests 20`, `# pass 20`, `# fail 0`; `make plugin-test` runs the same and passes.
+Completed: direct Node suite and `make plugin-test` pass 24/24; tests pin mode dispatch, required task fields, structured result/raw fallback, and no-queue rejection. Correlation, cleanup, patch-mode, and auth behavior remain passing. Final code and security reviews are clean.
 
-- [ ] **Step 2: German-text gate across the repository (excluding `docs/specs`, `docs/plans`)**
+- [x] **Step 5: Commit correction after review**
 
 ```sh
-grep -rInE 'ungueltig|gueltig|Fehler|fehlt|Zeile|Antwort|Auftrag|Anfrage|Nachricht|Zustell|abgelehnt|Rueck|Schluessel|waehrend|pruef|loesch|Zeichen|beschaedigt|drueck|moeglich|noetig|laenger|ausserhalb|verschieden|Verzeichnis|Datei|geheim|falsch|kaputt|ueber|fuer|koennen|muessen|waehlen|naechste|Versuch|Richtung|Eigentum|dauerhaft|weitergegeben|unveraendert|verweigert|erwartet|bekam|Befehl|Verwendung|Kompaktierung|laeuft|Fahre|herunter|antwortete' --exclude-dir=.git --exclude-dir=specs --exclude-dir=plans .
-grep -rInEw 'der|die|das|und|oder|nicht|nur|muss|darf|wird|werden|ist|sind|fuer|mit|von|auf|aus|bei|nach|vor|wenn|dann|noch|schon|auch|aber|jede|jeder|dieser|diese|dieses|kein|keine|soll|kann|haben|wurde|zwischen|immer|niemals|jetzt|hier|dabei|damit|deshalb|sonst|statt|bereits|unter|ohne|gegen|seit|trotz|wegen|vom|zum|zur' --exclude-dir=.git --exclude-dir=specs --exclude-dir=plans .
+git add opencode/plugins/muse
+git commit -m "fix(plugin): use mode as GitHub authorization selector"
 ```
 
-Expected: no output.
+---
 
-- [ ] **Step 3: Spec §8 acceptance-criteria map**
+### Task 5: Finalize README and docs drafts
 
-| Criterion | Check |
+**Files:**
+- Modify: `README.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`
+- Do not modify the design spec or this plan in the implementation task.
+
+**Interfaces:**
+- Consumes: completed bridge and plugin behavior, `.env.example`, Makefile targets, and Task 4 GitHub-mode contract.
+- Produces: reviewed, safe public-facing docs. Public-facing docs contain no absolute local paths and no concrete loopback IP literals. Use generic path placeholders and loopback descriptions; retain exact ports, routes, environment names, and behavior. Preserve the existing bridge server setup wording and user-approved public-reuse wording.
+
+- [x] **Step 1: Correct and review the README**
+
+Keep exactly four second-level sections, in this order: `What is it?`, `How does it work?`, `OpenCode install`, `Bridge server setup`. Keep the README short, link to `docs/architecture.md`, `docs/configuration.md`, and `docs/development.md`, and include the local plugin directory reuse from the GitHub repository as source of truth. Preserve the user's explicit decision not to revise public-reuse wording; they expect the repository to become public again. Do not add npm publication or package-manifest setup.
+
+Document all three required bridge secrets exactly: `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_MUSE_BEARER_TOKEN`, and `BRIDGE_OPENCODE_HMAC_SECRET`. State that the Muse connector may use Bearer authentication and the OpenCode plugin signs requests with the OpenCode HMAC secret. Keep `BRIDGE_URL` as the Muse connector URL setting. Do not imply auth behavior changed.
+
+- [x] **Step 2: Align architecture and configuration docs**
+
+In `docs/architecture.md`, accurately describe current routes and roles, authentication, queue persistence and delivery, session routing, security boundary/logging, and deployment/network behavior. Keep the 8787 production port and Tailscale Serve HTTPS 443 behavior accurate; say loopback without printing a loopback IP literal.
+
+In `docs/configuration.md`, document current bridge, CLI, and plugin settings, defaults and validation rules; state `.env.example` is the canonical key list. Identify the three required bridge secrets above, distinguish Muse Bearer use from OpenCode HMAC signing, and retain exact 32-character, 43-character, and mutual-distinctness rules where applicable. Do not add legacy secret fallback or any `ORB_*` names.
+
+- [x] **Step 3: Align development docs**
+
+In `docs/development.md`, document the exact test commands:
+
+```sh
+go vet ./...
+go test ./... -count=1
+go test ./... -count=1 -race
+node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs
+make plugin-test
+make docker-test
+```
+
+Explain Node 22 `--experimental-strip-types`, Go 1.24 and Node 22 toolchains, available Make targets, and that race and Docker integration checks require suitable host capabilities. Document plugin GitHub mode and its structured success result/raw-response fallback accurately. Do not suggest artificial delays or retries.
+
+- [x] **Step 4: Redact and review the public-facing drafts**
+
+Search the four files for absolute local paths and concrete loopback IP literals; replace them with generic path placeholders and loopback descriptions without changing runtime contract details. Review every command and environment reference against the current files. Run the humanizer pass on `README.md` and the three docs. Review for accidental secrets, private URLs/hostnames, internal hosts, PII, or other private project data; resolve all findings before user approval and before committing.
+
+- [x] **Step 5: Verify docs**
+
+```sh
+test "$(grep -c '^## ' README.md)" -eq 4
+grep -i 'orb' README.md
+grep -i 'canonical' docs/configuration.md
+test -f docs/architecture.md && test -f docs/configuration.md && test -f docs/development.md
+```
+
+Acceptance: README has exactly the four required sections and all three links; it uses `Bridge server setup`; README has no `orb` match; configuration names `.env.example` as canonical; docs agree with handlers, configuration, plugin behavior, and Makefile. Run both German-text gates from “Canonical verification snippets” over the three docs and README; expected output is empty. Confirm links resolve. Reviewer must approve the public-data redaction before commit.
+
+- [x] **Step 6: Commit after review and approval**
+
+```sh
+git add README.md docs/architecture.md docs/configuration.md docs/development.md
+git commit -m "docs: finalize Muse bridge documentation"
+```
+
+Completed in `59e33fa` after clean code/security reviews and user approval of the exact four-file draft before local commit/push. Public-reuse wording is preserved per user decision.
+
+---
+
+### Task 6: Final verification gate
+
+**Files:** none (verification only).
+
+- [x] **Step 1: Run available tests and syntax/config checks**
+
+```sh
+go vet ./...
+go test ./... -count=1
+node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs
+make plugin-test
+sh -n scripts/docker-integration-test.sh
+```
+
+Run with the Go and Node toolchains configured as in Global Constraints.
+Acceptance: each command exits 0. `docker compose config` is checked with a temporary `.env` copied from `.env.example` and removed afterwards. The Docker integration test and Go race test remain manual host checks due to this environment’s host limitations.
+
+Verification result: `go vet ./...`, `go test ./... -count=1`, the direct Node plugin suite, and `make plugin-test` passed; both plugin runs passed 24/24. `sh -n scripts/docker-integration-test.sh` and `docker compose config` (using a temporary `.env`, removed afterwards) passed. The race test was not run because no C compiler/CGO is available; Docker integration was not run because the Docker daemon is unavailable.
+
+- [x] **Step 2: Run repository rename, docs, and history checks**
+
+Run the spec §8 checks: no non-`forbidden` `orb` matches outside `docs/specs` and `docs/plans`; no `claude`/`Claude`/`ClaudeSecret` outside the allowed model ID; no German text in code, script, Docker/config, README, or docs; README has the required four sections and links; `.env.example` is canonical; orphan root markdown files are absent; module path and import are correct; renamed file history follows; dead symbols are absent and retained seams remain; legacy signature test still asserts 401; baseline test coverage remains.
+
+For safe public documentation, repeat the absolute-local-path and concrete-loopback-IP scan against `README.md` and `docs/{architecture,configuration,development}.md`.
+
+Completed checks: rename scan clean apart from words containing `forbidden`; Claude scan contains only the approved `claude-sonnet-4-5`; German gates clean; README structure/links and path/IP redaction checks passed; module/import/history checks passed; obsolete production symbols are absent and retained helper checks passed.
+
+- [x] **Step 3: Map acceptance criteria and report manual checks**
+
+| Spec criterion | Verification |
 |---|---|
-| 1 `go vet ./...` | Step 1 |
-| 2 `go test ./... -count=1` | Step 1 |
-| 3 `go test ./... -count=1 -race` | manual host check (needs `CGO_ENABLED=1` + C compiler) |
-| 4 node plugin tests + `make plugin-test` | Step 1 |
-| 5 `docker compose config` | Step 1 (with temporary `.env`) |
-| 6 script has no `/webhook/orb`, `to_orb`, `orb-opencode-bridge`, `claude`, German; `sh -n` | Task 3 Step 7; the Docker run itself is a manual host check |
-| 7 no `orb` outside `forbidden` and the historical docs | Step 2 (`--exclude-dir=specs --exclude-dir=plans` refinement) |
-| 8 no `claude`/`Claude`/`ClaudeSecret` except `claude-sonnet-4-5` | `grep -rIn 'claude\|Claude\|ClaudeSecret' main.go internal opencode scripts Dockerfile docker-compose.yml .env.example Makefile | grep -v 'claude-sonnet-4-5'` (nothing) |
-| 9 no German text | Step 2 |
-| 10 README four sections + links + no ORB wording; `docs/configuration.md` names `.env.example` | Task 4 Step 5 |
-| 11 two orphan markdown files deleted | `test ! -e meta_muse_spark_opencode_delegation_strategy.md && test ! -e opencode_codex_integration_guide.md` |
-| 12 module path and import | `grep -n muse-opencode-bridge go.mod main.go` |
-| 13 `git log --follow` shows pre-rename commits | `git log --follow --oneline opencode/plugins/muse/bridge.ts | tail -3` etc. |
-| 14 dead symbols gone, keep-list present | `grep -rn 'func (q \*Queue) Counts\|func (q \*Queue) HasDeliveredSession\|func (v \*Verifier) NonceCount\|^func Sign(' internal` (no output) and the six keep-list functions (6 matches) |
-| 15 legacy signature still expects 401, computed inline | `grep -n 'sigLegacy' internal/bridge/security_test.go` shows the inline `hmac.New` fixture and `http.StatusUnauthorized` |
-| 16 every baseline test still exists | `git diff 68fc120 --stat` and `grep -c '^func Test' internal/bridge/*_test.go` per file compared with `git show 68fc120:internal/bridge/<file> | grep -c '^func Test'` |
+| 1–3 Go vet, unit tests, race tests | Go checks passed; race not run because no C compiler/CGO is available |
+| 4 plugin tests and `make plugin-test` | Both passed 24/24, including mode-only tests |
+| 5 compose config | Step 1 with temporary `.env` |
+| 6 integration script and Docker integration | `sh -n` passed; Docker run not run because Docker daemon is unavailable |
+| 7–9 rename and English gates | Step 2 |
+| 10 README/docs contracts | Task 5 Step 5 and Step 2 |
+| 11–16 deletions, module/history, dead code, legacy signature, test coverage | Step 2 |
+| Approved addendum: mode-only GitHub selection, structured result/fallback, auth unchanged | Task 4 correction/tests and Task 5 doc review |
 
-- [ ] **Step 4: Report diff summary and manual host checks**
-
-```sh
-git diff 68fc120 --stat
-git status --short
-```
-
-Record as manual host checks (not runnable here):
-1. `go test ./... -count=1 -race` on a host with `CGO_ENABLED=1` and a C compiler.
-2. `make docker-test` (`scripts/docker-integration-test.sh`) on a host with a working Docker daemon; it must exercise `/webhook/muse`, `to_muse`, `muse-opencode-bridge:integration-test` and label `muse-opencode-bridge.integration-test`.
-3. OpenCode 2.7.0 plugin load: install `opencode/plugins/muse` at `/srv/opencode/workspace/.opencode/plugins/muse`, reload OpenCode, verify `muse_delegate` queues a task and `muse_run` returns a reply.
-4. Operator upgrade steps from spec §10: stop old bridge and drain messages with the old CLI (`./bridge poll`, `./bridge ack <id>`, `./bridge send-opencode`, `./bridge send-orb`); remove `/data/bridge-queue.jsonl` and `/data/bridge-queue.jsonl.nonces.jsonl` from the `bridge-data` volume; `docker compose up -d --build`; replace the plugin directory with `opencode/plugins/muse` and switch env/options to `MUSE_BRIDGE_URL`, `MUSE_OPENCODE_SECRET_FILE`, `BRIDGE_OPENCODE_HMAC_SECRET` and the `opencode.json` package path to `/srv/opencode/workspace/.opencode/plugins/muse`; move `/etc/orb/opencode-hmac-secret` to `/etc/muse/opencode-hmac-secret` and update the OpenCode service environment; update external callers to `send-muse`, `to_muse`, `POST /webhook/muse`.
-
-No commit: this task makes no file changes.
+Available-environment final verification is complete. Code/security reviews are clean. Manual host checks remaining: `go test ./... -count=1 -race` (requires CGO and a C compiler) and Docker integration (requires an available Docker daemon). Do not commit this verification task.
