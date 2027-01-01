@@ -11,6 +11,8 @@ process.env.MUSE_TEST_SECRET = SECRET
 const FakeSchema = {
   String: "string",
   Struct: (fields) => ({ fields }),
+  Literal: (...values) => ({ literal: values }),
+  optional: (schema) => ({ optional: schema }),
 }
 
 function fakeCtx(overrides = {}) {
@@ -97,8 +99,9 @@ test("setup registers muse-developer agent and both tools", async () => {
     calls.tools.map((t) => t.name),
     ["muse_delegate", "muse_run"],
   )
+  assert.deepEqual(calls.tools[0].input, { fields: { task: "string" } })
+  assert.deepEqual(calls.tools[1].input, { fields: { task: "string", mode: { optional: { literal: ["patch", "github"] } } } })
   for (const tool of calls.tools) {
-    assert.deepEqual(tool.input, { fields: { task: "string" } })
     assert.equal(tool.options.codemode, false)
     assert.equal(typeof tool.execute, "function")
   }
@@ -198,6 +201,58 @@ test("muse_run result survives cleanup failure", async () => {
   } finally {
     await bridge.close()
   }
+})
+
+test("muse_run explicit patch mode keeps patch flow", async () => {
+  const bridge = await bridgeServer((_req, res) => { res.writeHead(202, {"Content-Type":"application/json"}); res.end('{"queued":"q-patch","duplicate":false}') })
+  const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+  const events = (async function* () { yield syntheticEvent(transportID, "q-patch", "Patch reply") })()
+  try {
+    const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const result = await run.execute({ task: "Review", mode: "patch" }, toolContext)
+    assert.match(result.content, /Patch reply/); assert.equal(result.metadata.mode, "patch")
+  } finally { await bridge.close() }
+})
+
+test("muse_run github mode formats structured result", async () => {
+  const bridge = await bridgeServer((_req, res) => { res.writeHead(202, {"Content-Type":"application/json"}); res.end('{"queued":"q-gh","duplicate":false}') })
+  const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+  const reply = JSON.stringify({ commit_sha: "abc123", branch: "feat/x", message: "feat: x" })
+  const events = (async function* () { yield syntheticEvent(transportID, "q-gh", reply) })()
+  try {
+    const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" })
+    const result = await run.execute({ task, mode: "github" }, toolContext)
+    assert.match(result.content, /GitHub mode result/); assert.match(result.content, /commit_sha: abc123/)
+    assert.equal(result.metadata.commit_sha, "abc123"); assert.equal(bridge.requests[0].body.text, task)
+    assert.deepEqual(calls.removed, [{ sessionID: transportID }])
+  } finally { await bridge.close() }
+})
+
+test("muse_run github mode returns raw fallback for unstructured reply", async () => {
+  const bridge = await bridgeServer((_req, res) => { res.writeHead(202, {"Content-Type":"application/json"}); res.end('{"queued":"q-raw","duplicate":false}') })
+  const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+  const events = (async function* () { yield syntheticEvent(transportID, "q-raw", '{"error":"nope","branch":"feat/x"}') })()
+  try {
+    const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" })
+    const result = await run.execute({ task, mode: "github" }, toolContext)
+    assert.match(result.content, /Muse response/); assert.match(result.content, /"error":"nope"/)
+    assert.equal(result.metadata.commit_sha, undefined)
+  } finally { await bridge.close() }
+})
+
+test("muse_run rejects invalid mode and github inputs before queueing", async () => {
+  const { ctx, calls } = fakeCtx(); await setupMuse(ctx, FakeSchema)
+  const run = calls.tools.find((t) => t.name === "muse_run")
+  await assert.rejects(run.execute({ task: "Review", mode: "auto" }, toolContext), /Invalid muse_run mode/)
+  await assert.rejects(run.execute({ task: "not json", mode: "github" }, toolContext), /JSON string/)
+  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x" }), mode: "github" }, toolContext), /base_commit/)
+  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: 1, instructions: "x" }), mode: "github" }, toolContext), /base_commit/)
+  assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0)
 })
 
 test("index.ts wires Plugin.define with setupMuse (static)", async () => {

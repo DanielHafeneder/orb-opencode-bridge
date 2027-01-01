@@ -15,11 +15,11 @@ Do not use this for local coding, file, shell, git, or server tasks. For an expl
 
 Muse cannot see this OpenCode session or workspace, so include all relevant details, dates, constraints, and context in the task. This tool only queues the task and returns immediately. Muse's answer arrives later as a synthetic background notice (<background-result kind="muse">) in this exact same session, not as a user prompt. Do not wait or poll after calling; finish your turn or continue with independent work. Call this tool only from the primary conversation, never from a subagent, because the answer must return to the user's session.`
 
-const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content, in patch mode.
+const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content. Mode is optional: omitted or "patch" keeps patch mode; "github" dispatches a GitHub-mode task whose task is a JSON string with repo, branch, base_commit, and instructions, and Muse implements on that existing branch and returns commit_sha, branch, and message.
 
 ONLY use when the user explicitly requested Muse for this task. Never use Muse because another model failed, timed out, was rate-limited, or as an automatic fallback; keep existing OpenCode model fallback chains unchanged and never configure Muse as an OpenCode model/provider.
 
-Muse has no access to this workspace and no GitHub automation. OpenCode supplies the relevant context and remains responsible for the workspace:
+In patch mode Muse has no access to this workspace. OpenCode supplies the relevant context and remains responsible for the workspace:
 - include the goal, acceptance criteria, relevant file paths, exact file contents or diff, constraints, and desired output format in task
 - send only the smallest relevant context, not the whole repository
 - apply returned patches or small-file content yourself with the normal edit/write tools, then test and review the result
@@ -37,6 +37,37 @@ Muse has no access to this workspace and no GitHub automation. Work in patch mod
 4. Run the relevant build, tests, and checks. Review your diff for correctness, simplicity, and unintended changes. If Muse's answer is incomplete or conflicts with the code, ask Muse a focused follow-up with muse_run or ask the user.
 5. Do not commit or push unless the user explicitly asks; leave commits to the normal workflow.
 Report files changed, checks run and their results, and any remaining risks or questions.`
+
+
+function validateRunInput(task: any, mode: any): "patch" | "github" {
+  const resolved = mode ?? "patch"
+  if (resolved !== "patch" && resolved !== "github") {
+    throw new Error(`Invalid muse_run mode: ${String(mode)} (expected "patch" or "github")`)
+  }
+  if (resolved === "github") {
+    let parsed: any
+    try { parsed = JSON.parse(task) } catch { throw new Error("GitHub mode task must be a JSON string with repo, branch, base_commit, and instructions") }
+    for (const field of ["repo", "branch", "base_commit", "instructions"]) {
+      if (typeof parsed?.[field] !== "string" || parsed[field].length === 0) {
+        throw new Error(`GitHub mode task requires string field: ${field}`)
+      }
+    }
+  }
+  return resolved
+}
+
+function formatGithubReply(reply: string, queueID: string): { content: string; structured?: any } {
+  try {
+    const parsed = JSON.parse(reply)
+    if (typeof parsed?.commit_sha === "string" && typeof parsed?.branch === "string" && typeof parsed?.message === "string") {
+      return {
+        content: `GitHub mode result (queue ID ${queueID}):\ncommit_sha: ${parsed.commit_sha}\nbranch: ${parsed.branch}\nmessage: ${parsed.message}`,
+        structured: parsed,
+      }
+    }
+  } catch {}
+  return { content: `Muse response (queue ID ${queueID}):\n\n${reply}` }
+}
 
 // Registration kept separate from index.ts so it can be integration
 // tested with a mocked OpenCode context (index.test.mjs).
@@ -84,9 +115,10 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
       tools.add({
         name: "muse_run",
         description: RUN_DESCRIPTION,
-        input: Schema.Struct({ task: Schema.String }),
+        input: Schema.Struct({ task: Schema.String, mode: Schema.optional(Schema.Literal("patch", "github")) }),
         options: { codemode: false },
-        execute: async ({ task }, context) => {
+        execute: async ({ task, mode }, context) => {
+          const resolvedMode = validateRunInput(task, mode)
           const bridgeURL = resolveBridgeURL(ctx.options)
           const secret = readSecret(ctx.options)
           // Deterministic transport session ID: a retry of the same
@@ -123,9 +155,16 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
             })
             watcher.expect(result.queued)
             const reply = await watcher.wait()
+            if (resolvedMode === "github") {
+              const formatted = formatGithubReply(reply, result.queued)
+              return {
+                content: formatted.content,
+                metadata: { queueID: result.queued, duplicate: result.duplicate, mode: resolvedMode, ...(formatted.structured ? { commit_sha: formatted.structured.commit_sha, branch: formatted.structured.branch, message: formatted.structured.message } : {}) },
+              }
+            }
             return {
               content: `Muse response (queue ID ${result.queued}):\n\n${reply}`,
-              metadata: { queueID: result.queued, duplicate: result.duplicate },
+              metadata: { queueID: result.queued, duplicate: result.duplicate, mode: resolvedMode },
             }
           } finally {
             await watcher?.close().catch(() => {})
