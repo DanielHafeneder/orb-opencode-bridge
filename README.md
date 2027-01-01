@@ -91,10 +91,23 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Übereinstimmung, leitet den Idempotenz-Schlüssel immer aus
   `reply_to` ab (nicht vom Aufrufer überschreibbar)
   (dieselbe Rückantwort wird nie doppelt eingereiht/ausgeführt) und
-  der Worker sendet den Prompt als neuen Turn in genau diese
-  Session, mit denselben `sending`/`unknown`-Recovery-Regeln.
-  `reply_to` auf `opencode_result`-Feedback ist verboten (keine
-  Antwort-Schleife).
+  der Worker stellt sie als **synthetische** Nachricht in genau diese
+  Session zu (`POST /api/session/{id}/synthetic`), nicht als User-Prompt.
+  Text ist `<background-result kind="muse" queue="<reply_to>"
+  state="completed">…</background-result>`, Beschreibung
+  `Muse-Antwort (Queue-ID <reply_to>)`, Metadaten
+  `{"source":"orb-muse","queueID":"<reply_to>"}`; die Message-ID ist
+  deterministisch aus der Queue-ID abgeleitet. Damit erscheint die
+  Antwort als Muse-Hintergrundmeldung statt als Nutzereingabe.
+  Standardmäßig startet sie mit `resume=true` einen Agent-Turn und
+  liefert wie bisher `opencode_result`-Feedback (inkl.
+  `reply_to`). Mit `reply_resume=false` am ursprünglichen
+  OpenCode-Auftrag (`kind=result`) wird die Einstellung auf die
+  Rückantwort vererbt: synthetische Zustellung mit `resume=false`
+  (nur Inbox, kein Agent-Turn, kein Feedback). `reply_resume` wird
+  nur auf `/webhook/opencode` bei `kind=result` akzeptiert, nicht auf
+  `/webhook/orb`. `reply_to` auf `opencode_result`-Feedback ist
+  verboten (keine Antwort-Schleife).
 - **OpenCode-Anbindung:** nur `http://127.0.0.1:4096` (Loopback, Port 4096,
   kein Pfad/Query/Userinfo – sonst Startverweigerung), nur definierte
   HTTP-API (OpenCode 2.7.0 V2: `POST /api/session` mit
@@ -111,9 +124,16 @@ lokale Host-CLI (direkter DB-Zugriff), über das Netz nicht erreichbar.
   Defaults überschrieben werden – nur Annahme,
   danach Polling `GET /api/session/{id}/message` bis zum idle-Marker
   des Turns, `GET /api/info`), keine Redirects auf fremde Hosts.
-  Die Prompt-ID ist deterministisch aus der Queue-ID abgeleitet
-  (Idempotenz), POSTs werden trotzdem nie blind wiederholt; Timeout
-  oder Fehler nach Annahme = `unknown`, manuelle Klärung.
+  Die Prompt-ID (und die synthetische Reply-ID) ist deterministisch aus
+  der Queue-ID abgeleitet (Idempotenz), POSTs werden trotzdem nie blind
+  wiederholt; Timeout oder Fehler nach Annahme = `unknown`, manuelle
+  Klärung. Für `reply_to`-Rückantworten wird `POST
+  /api/session/{id}/synthetic` genutzt (`id`, `text`, `description`,
+  `metadata`, `resume`); bei `resume=false` wird die Annahme nur
+  validiert und sofort zurückgekehrt, bei `resume=true` pollt der
+  Worker den Assistant-Turn wie bei einem Prompt. `metadata` mit
+  Agent/Modell wird bei bestehenden Sessions und Rückantworten nie
+  gesetzt.
   Auch die Session-ID beim Anlegen ist deterministisch aus Queue-ID
   und Queue-`CreatedAt` abgeleitet (`ses_` + 12 Hex für den
   invertierten Millisekunden-Zeitstempel + 14 Base62, wird als `id`
@@ -276,17 +296,24 @@ Tailscale-Serve-URL `https://<maschine>.<tailnet>.ts.net` (Port 443).
 ## OpenCode-Plugin: OpenCode → Muse
 
 Die Gegenrichtung (OpenCode beauftragt Muse und bekommt die Antwort als
-neuen Turn in derselben Session) läuft als OpenCode-V2-Plugin **im
+synthetische Hintergrundmeldung in derselben Session bzw. synchron über
+das `muse_run`-Transport-Tool) läuft als OpenCode-V2-Plugin **im
 OpenCode-Prozess**, nicht im Bridge-Container. Das Bridge-Image bleibt
 reines Go/scratch; das Plugin wird vom laufenden `opencode serve` aus dem
 Workspace geladen.
 
 Dateien im Repo:
 
-- `opencode/plugins/orb-muse/index.ts` – V2-Plugin, registriert das Tool
-  `muse_delegate`.
-- `opencode/plugins/orb-muse/bridge.ts` – HMAC-v2-Signierung und Aufruf
-  von `POST /webhook/opencode`.
+- `opencode/plugins/orb-muse/index.ts` – V2-Plugin-Einstieg
+  (`Plugin.define`, id `orb-muse`).
+- `opencode/plugins/orb-muse/setup.ts` – Registrierung des Tools
+  `muse_delegate`, des synchronen Tools `muse_run` und des explizit
+  nutzbaren Subagenten `muse-developer` (Modus `subagent`, ohne
+  automatische Fallback-Rolle); getrennt testbar mit gemocktem
+  OpenCode-Kontext (`index.test.mjs`).
+- `opencode/plugins/orb-muse/bridge.ts` – HMAC-v2-Signierung, Aufruf
+  von `POST /webhook/opencode` und Korrelation der synthetischen
+  `session.inbox.enqueued`-Antwort für `muse_run`.
 - `opencode/AGENTS.md.example` – optionale Kurzregel für den Workspace.
 
 Installation auf dem Debian-Host:
@@ -331,21 +358,76 @@ Installation auf dem Debian-Host:
    }
    ```
 3. Delegationsregeln in `/srv/opencode/workspace/AGENTS.md` übernehmen;
-   Vorlage: `opencode/AGENTS.md.example`.
+   Vorlage: `opencode/AGENTS.md.example`. Falls der Orchestrator
+   `subagent` per Blanket-Deny (`resource: "*"`) sperrt, dort
+   zusätzlich `muse-developer` als erlaubten Subagenten eintragen –
+   die bestehenden Spezialisten und Modell-Fallback-Ketten bleiben
+   unverändert. `muse-developer` wird vom Plugin registriert; keine
+   lokale Agent-Datei nötig. Beispiel für einen Eintrag in der
+   Server-Konfiguration (nicht in der lokalen Config):
+   ```jsonc
+   { "action": "subagent", "resource": "muse-developer", "effect": "allow" }
+   ```
+   Der Eintrag muss nach einem Blanket-Deny (`resource: "*"`) stehen;
+   die Regeln gelten last-match-wins.
 4. OpenCode lädt lokale Plugins automatisch (notfalls `/reload`). Test:
-   den Build-Agenten mit `muse_delegate` eine Aufgabe einreihen lassen;
-   die Bridge zeigt `kind=result` mit `session_id`, Muses Antwort kommt
-   als neuer User-Prompt in genau derselben Session.
-5. Nur aus der Hauptkonversation delegieren, nicht aus einem Subagent:
-   `context.sessionID` wäre sonst die Child-Session und die Antwort käme
-   nicht in der Session des Nutzers an.
+   - `muse_delegate` aus der Hauptkonversation reiht eine Aufgabe ein;
+     die Bridge zeigt `kind=result` mit `session_id`, Muses Antwort
+     erscheint als synthetische `<background-result kind="muse">`-Meldung
+     in derselben Session (kein User-Prompt).
+   - `muse_run` (bzw. expliziter `muse-developer`-Subagent) liefert
+     Muses Antwort synchron zurück und räumt die Transport-Session
+     danach wieder auf.
+5. Nur `muse_delegate` aus der Hauptkonversation delegieren, nicht aus
+   einem Subagent: `context.sessionID` wäre sonst die Child-Session und
+   die Antwort käme nicht in der Session des Nutzers an. `muse_run` ist
+   für den expliziten `muse-developer`-Workflow gedacht.
 
-Das Tool reiht nur ein und kehrt sofort zurück; es wartet/pollt nicht.
-Die Antwort kommt über den vorhandenen `reply_to`-Pfad der Bridge als
-neuer Prompt in dieselbe Session, ohne Modell/Agent zu überschreiben.
-Die Idempotenz-ID wird deterministisch aus Session-, Message- und
-Call-ID gebildet, sodass ein Retry desselben Tool-Aufrufs keine zweite
-Muse-Aufgabe erzeugt.
+`muse_delegate` reiht nur ein und kehrt sofort zurück; es wartet/pollt
+nicht. Die Antwort kommt über den `reply_to`-Pfad der Bridge als
+synthetische Nachricht mit `resume=true` in dieselbe Session, ohne
+Modell/Agent zu überschreiben. Die Idempotenz-ID wird deterministisch aus
+Session-, Message- und Call-ID gebildet, sodass ein Retry desselben
+Tool-Aufrufs keine zweite Muse-Aufgabe erzeugt.
+
+`muse_run` ist der synchrone Patch-Mode-Transport: Es legt eine
+temporäre Transport-Session mit deterministischer ID (aus aufrufender
+Session, Message- und Call-ID) an, abonniert `session.inbox.enqueued` vor
+dem Queueing, delegiert mit `reply_resume=false` (synthetische Inbox-
+Zustellung ohne Agent-Turn und ohne `opencode_result`-Feedback), wartet
+auf die per Session, `source:"orb-muse"` und Queue-ID korrelierte Antwort
+und entfernt die Transport-Session anschließend wieder. Muse erhält
+keinen Workspace-Zugriff; OpenCode liefert den relevanten Kontext, wendet
+Patches/small-File-Inhalte an, testet und prüft selbst.
+
+**Transport-Session-ID (`ses_muse_` + 32 Hex): Beleglage und offene
+Punkte.** Die ID ist deterministisch aus aufrufender Session, Message-
+und Call-ID abgeleitet (SHA-256, `transportSessionID` in `bridge.ts`),
+damit ein Retry desselben Tool-Aufrufs dieselbe Transport-Session und
+denselben Idempotenz-Schlüssel nutzt. Aus diesem Repository belegbar:
+Die Bridge selbst akzeptiert das Format (ihre Session-ID-Prüfung ist
+`^[A-Za-z0-9_-]{1,128}$`, `server.go`), und die V2-API gibt laut
+Code-Kommentar in `opencode.go` eine bereits vorhandene Session mit
+caller-supplied `id` unverändert zurück. **Nicht** belegt und
+ausdrücklich **nicht** gegen eine laufende OpenCode-2.7.0-Installation
+live verifiziert: ob `ctx.session.create` in 2.7.0 eine ID außerhalb
+des nativen Formats (`ses_` + 12 Hex Zeitstempel + 14 Base62, siehe
+`sessionIDForQueue`) akzeptiert. Für die Transport-Session läuft kein
+Modell-Turn (nur synthetische Inbox-Zustellung mit `resume=false`),
+sodass die Gateway-Zeitstempelprüfung für Modell-Calls hier nicht
+greifen sollte; auch das ist eine Annahme, kein Live-Nachweis. Vor dem
+produktiven Einsatz ist einmal auf dem Host zu prüfen, ob OpenCode
+2.7.0 die `ses_muse_`-ID annimmt; falls nicht, muss die Ableitung auf
+das native Format umgestellt werden. Der Watcher-Teardown ist
+begrenzt (`close()` wartet höchstens 2 s, auch wenn der Event-Stream
+das Abort-Signal ignoriert), damit Cleanup und Tool-Call nie hängen.
+
+**Explizit-only und GitHub:** Muse wird für Coding, Review, Planung,
+Patches oder kleine Dateien nur genutzt, wenn der Nutzer Muse ausdrücklich
+angefragt; niemals als automatischer Fallback oder als OpenCode-Modell/
+Provider. Muse-GitHub-Zugriffe brauchen manuelle Bestätigung und sind
+für Automatisierung ungeeignet: keine Pushes, Commits oder PRs über
+Muse.
 
 **Sicherheitsgrenze:** OpenCode `shell` erbt `process.env`; wer das
 Secret in die OpenCode-Umgebung legt oder für denselben Unix-User
@@ -363,8 +445,8 @@ HMAC (drei Signatur-Header) oder – nur Muse-Routen – Bearer plus
 | Methode | Pfad | Rolle | Zweck |
 |---|---|---|---|
 | GET | `/health` | – | Lebenszeichen |
-| POST | `/webhook/orb` | Muse | `{"kind":"prompt","prompt":"...","session_id":"?","reply_to":"?","idempotency_key":"?"}` → `202` |
-| POST | `/webhook/opencode` | OpenCode | `{"kind":"event"\|"result","text":"...","session_id":"bei result Pflicht"}` → `202` |
+| POST | `/webhook/orb` | Muse | `{"kind":"prompt","prompt":"...","session_id":"?","reply_to":"?","idempotency_key":"?"}` → `202` (`reply_to` wird synthetisch zugestellt; `reply_resume` hier verboten) |
+| POST | `/webhook/opencode` | OpenCode | `{"kind":"event"\|"result","text":"...","session_id":"bei result Pflicht","idempotency_key":"?","reply_resume":false}` → `202` (`reply_resume` nur bei `kind=result`) |
 | POST | `/queue/claim` | Muse | `{"direction":"to_orb","lease_seconds":300}` → älteste Nachricht oder `{"item":null}` |
 | POST | `/queue/ack` | Muse | `{"id":"..."}` nur `to_orb` |
 | POST | `/queue/nack` | Muse | `{"id":"...","error":"..."}` nur `to_orb` |
@@ -376,8 +458,17 @@ go test ./... -count=1
 go test ./... -race
 go vet ./...
 make docker-test   # echter Docker-Test mit frischem Volume
-node --test opencode/plugins/orb-muse/bridge.test.mjs  # optional, Plugin-HMAC/Retry
+node --test opencode/plugins/orb-muse/bridge.test.mjs opencode/plugins/orb-muse/index.test.mjs  # Plugin-HMAC/Retry/Watcher + Setup-Integration (Mocks)
 ```
+
+Einschränkung der Setup-Testabdeckung: `index.test.mjs` prüft
+`setupOrbMuse()` mit gemocktem OpenCode-Kontext (Agent-/Tool-Registrierung,
+Session-Erstellung, Cleanup, Fehlerpfade), nicht den eigentlichen
+`Plugin.define`-Einstiegspunkt in `index.ts`, weil `@opencode/plugin` und
+`effect` hier nicht installiert sind. Ein statischer Test verifiziert
+zusätzlich die Verdrahtung in `index.ts` (`Plugin.define`, id `orb-muse`,
+`setupOrbMuse(ctx, Schema)`); das Laden des Plugins in OpenCode 2.7.0 selbst
+bleibt auf dem Host zu verifizieren.
 
 Der Docker-Integrationstest (`scripts/docker-integration-test.sh`)
 baut das Image, startet die Bridge mit komplett frischem benanntem
@@ -403,7 +494,9 @@ keine Aufgaben einreichen und nichts claimen, falsche Secrets, alte
 Timestamps, Replay/Cross-Route/Legacy-Signaturen, ungültige Richtungen/
 Parameter/Felder, Config-Zwang (getrennte Secrets, Loopback, Produktion 8787 bzw. Test 20000–29999, OpenCode 4096),
 Queue-Persistenz/Replay, Claim-Lease, Dead-Letter, Idempotenz,
-Worker-Zustellung + Ergebnis-Feedback, Rate-/Body-Limits, Fuzz-Seeds,
+Worker-Zustellung + Ergebnis-Feedback, synthetische Orchestrator-Antworten
+(Wrapper/Metadaten/deterministische ID, `reply_resume=false` ohne Turn und
+Feedback, Polling bei `resume=true`), Rate-/Body-Limits, Fuzz-Seeds,
 Doppel-JSON-Ablehnung (zweiter Decode muss `io.EOF` liefern),
 Log-Sauberkeit (keine Prompts/Antworten/Secrets).
 

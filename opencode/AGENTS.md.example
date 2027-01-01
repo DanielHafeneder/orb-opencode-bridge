@@ -1,25 +1,50 @@
 # Muse delegation
 
-You can delegate personal or external tasks to Muse with the `muse_delegate` tool.
+The `orb-muse` plugin provides two explicit paths:
 
-Use `muse_delegate` for tasks that need Muse's personal context or external tools:
+- `muse_delegate` — asynchronous personal or external tasks for Muse (calendar,
+  email, reminders, web research with Muse's context, messaging the user, other
+  external services). Use it only from the primary conversation, never from a
+  subagent.
+- `muse-developer` — an explicit-only subagent for reviews, planning, patches,
+  and small files in patch mode. It calls the synchronous `muse_run` tool, then
+  applies, tests, and reviews Muse's answer in the OpenCode workspace.
 
-- calendar and scheduling
-- email
-- reminders
-- web research that needs Muse's context
-- messaging or notifying the user
-- other personal or external services OpenCode cannot reach
+## Explicit-only rule
 
-Do not use it for local coding, file editing, shell commands, git, or server work.
+Use Muse for coding, review, planning, patch, or small-file work only when the
+user explicitly asks for Muse. Never select `muse-developer` or call `muse_run`
+automatically, because another model failed, timed out, or was rate-limited.
+Keep the existing OpenCode free-model → Codex/OpenAI/Google fallback chains
+unchanged; Muse is not an OpenCode model or provider.
 
-Muse cannot see this OpenCode session or workspace. Pass one complete,
-self-contained task with all relevant details, dates, constraints, and context.
+If the orchestrator has a blanket `subagent` deny rule, allow only the
+`muse-developer` resource alongside the normal specialists. Do not replace any
+existing specialist or fallback entry.
 
-`muse_delegate` only queues the task and returns immediately. Muse's answer arrives
-later as a new user prompt in this same session. Do not wait or poll after calling
-it, and do not call it again just to check the answer. End your turn or continue
-with independent work; the session will resume when Muse replies.
+## Patch mode and GitHub
 
-Call `muse_delegate` only from the primary conversation, never from a subagent:
-the answer must return to the user's session, not to a child session.
+Muse cannot see this workspace. OpenCode remains responsible for the workspace:
+
+1. Prepare the smallest relevant context: goal, acceptance criteria, file paths,
+   exact file contents or diff, constraints, tests, and expected output format.
+   Do not send the whole repository.
+2. Send it to Muse (normally via `muse-developer` → `muse_run`) asking for a
+   review, plan, patch, or small-file content.
+3. Inspect Muse's answer, apply patches or small-file changes with the normal
+   edit/write tools, run the relevant tests/checks, and review the diff.
+4. Muse GitHub access requires manual user confirmation and is unsuitable for
+   automation. Never ask Muse to push, commit, open PRs, or use GitHub
+   automation; if the task needs GitHub, stop and ask the user.
+
+## Muse answer delivery
+
+`muse_delegate` only queues the task and returns immediately. Muse's answer
+arrives later as a synthetic background notice
+(`<background-result kind="muse" queue="..." state="completed">...</background-result>`)
+in the same session, not as a user prompt. Do not wait, poll, or call
+`muse_delegate` again just to check the answer; end your turn or continue with
+independent work. The session resumes when Muse replies.
+
+`muse_run` waits synchronously and returns Muse's answer directly to the
+calling agent; it is intended for the `muse-developer` workflow.

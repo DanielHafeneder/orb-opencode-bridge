@@ -250,6 +250,69 @@ func promptMessageID(idempotencyKey string) string {
 	return "msg_" + hex.EncodeToString(sum[:16])
 }
 
+// syntheticMessageID: deterministische Idempotenz-ID fuer synthetische
+// Muse-Antworten, getrennt vom Prompt-Namensraum.
+func syntheticMessageID(idempotencyKey string) string {
+	sum := sha256.Sum256([]byte("orb-bridge-synthetic:" + idempotencyKey))
+	return "msg_" + hex.EncodeToString(sum[:16])
+}
+
+// museReplyText bindet die Muse-Antwort sichtbar als Hintergrund-Ergebnis
+// ein, statt sie wie eine Eingabe des Nutzers wirken zu lassen.
+func museReplyText(queueID, text string) string {
+	return fmt.Sprintf("<background-result kind=\"muse\" queue=\"%s\" state=\"completed\">\n%s\n</background-result>", queueID, text)
+}
+
+// SyntheticReply stellt eine Muse-Rueckantwort als synthetische Nachricht
+// in eine bestehende Session zu (POST /api/session/{id}/synthetic).
+// resume=false reiht nur in den Inbox ein, ohne einen Agent-Turn zu starten
+// (fuer die synchrone Transport-Session von muse_run). Nur bei resume=true
+// wird auf den abgeschlossenen Assistant-Turn gewartet.
+func (c *OpenCodeClient) SyntheticReply(ctx context.Context, text, sessionID, idempotencyKey, replyTo string, resume bool) (*PromptResult, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("Muse-Antwort leer")
+	}
+	if sessionID == "" || !sessionPattern.MatchString(sessionID) {
+		return nil, errors.New("Session-ID ungueltig")
+	}
+	if replyTo == "" || !sessionPattern.MatchString(replyTo) {
+		return nil, errors.New("Reply-To ungueltig")
+	}
+	if idempotencyKey == "" {
+		return nil, fmt.Errorf("%w: Idempotenz-Schluessel fuer synthetische Antwort fehlt", errNotSent)
+	}
+	msgID := syntheticMessageID(idempotencyKey)
+	body := map[string]any{
+		"id":          msgID,
+		"text":        museReplyText(replyTo, text),
+		"description": "Muse-Antwort (Queue-ID " + replyTo + ")",
+		"metadata": map[string]any{
+			"source":  "orb-muse",
+			"queueID": replyTo,
+		},
+		"resume": resume,
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/synthetic"
+	raw, err := c.do(ctx, http.MethodPost, path, body)
+	if err != nil {
+		return nil, fmt.Errorf("Synthetische Antwort senden: %w", classifyPromptError(err))
+	}
+	var env v2Envelope
+	var inbox struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &env) != nil || len(env.Data) == 0 || json.Unmarshal(env.Data, &inbox) != nil || inbox.ID == "" {
+		return nil, &DeliveryUnknownError{Cause: errors.New("Synthetic-Annahme-Antwort ungueltig")}
+	}
+	if inbox.ID != msgID {
+		return nil, &DeliveryUnknownError{Cause: errors.New("Synthetic-Annahme mit unerwarteter ID")}
+	}
+	if !resume {
+		return &PromptResult{SessionID: sessionID, Text: text}, nil
+	}
+	return c.waitForAnswer(ctx, sessionID, msgID)
+}
+
 // Prompt sendet einen Prompt (V2, asynchron) und wartet per Polling
 // auf die fertige Assistant-Antwort. Die Annahme-Antwort
 // (Session.Inbox.User) ist NICHT die fertige Antwort. Fertig ist ein
@@ -471,9 +534,10 @@ func (c *OpenCodeClient) waitForAnswer(ctx context.Context, sessionID, msgID str
 				default:
 					return nil, &DeliveryUnknownError{Cause: errors.New("Idle-Marker mit ungueltigem Outcome")}
 				}
-			case "user":
-				// Naechster Turn ohne Idle-Abschluss unseres Turns:
-				// unvollstaendig, keine Antwort zurueckgeben.
+			case "user", "synthetic":
+				// Naechster Turn (User oder synthetischer Hinweis) ohne
+				// Idle-Abschluss unseres Turns: unvollstaendig, keine
+				// Antwort zurueckgeben.
 				return nil, &DeliveryUnknownError{Cause: errors.New("Turn ohne Idle-Abschluss beendet")}
 			}
 		}
