@@ -273,4 +273,3 @@ test("index.ts wires Plugin.define with setupMuse (static)", async () => {
   assert.match(src, /id:\s*"muse"/)
   assert.match(src, /await setupMuse\(ctx, Schema\)/)
 })
-
