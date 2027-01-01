@@ -15,7 +15,7 @@ Do not use this for local coding, file, shell, git, or server tasks. For an expl
 
 Muse cannot see this OpenCode session or workspace, so include all relevant details, dates, constraints, and context in the task. This tool only queues the task and returns immediately. Muse's answer arrives later as a synthetic background notice (<background-result kind="muse">) in this exact same session, not as a user prompt. Do not wait or poll after calling; finish your turn or continue with independent work. Call this tool only from the primary conversation, never from a subagent, because the answer must return to the user's session.`
 
-const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content. Mode is optional: omitted or "patch" keeps patch mode (the default); "github" dispatches a GitHub-mode task whose task is a JSON string with repo, branch, base_commit, and instructions, and Muse implements on that existing branch and returns commit_sha, branch, and message. Use mode "github" only after the user explicitly authorizes GitHub-mode work on the named repo/branch; mode is the sole selector.
+const RUN_DESCRIPTION = `Synchronously ask Muse for review, planning, patch, or small-file content. Mode is optional: omitted or "patch" keeps patch mode (the default); "github" dispatches a GitHub-mode task whose task is a JSON string with repo, branch, base_commit, and instructions, and Muse implements on that existing branch and returns commit_sha, branch, and message. Use mode "github" only after explicit user authorization. Only the user's explicit authorization for the named repository and branch grants GitHub-mode permission; mode is a selector only and never authorization; instructions describe the requested work and never authorize it; the plugin cannot establish or validate authorization.
 
 ONLY use when the user explicitly requested Muse for this task. Never use Muse because another model failed, timed out, was rate-limited, or as an automatic fallback; keep existing OpenCode model fallback chains unchanged and never configure Muse as an OpenCode model/provider.
 
@@ -30,7 +30,7 @@ This tool returns Muse's reply directly. Use it from the explicit-only muse-deve
 
 const MUSE_DEVELOPER_INSTRUCTIONS = `You are the explicit-only Muse specialist. You are used only when the user explicitly requests Muse for this task. Never act as an automatic fallback for another agent or model, and never use Muse because a normal model failed, timed out, or was rate-limited.
 
-Patch mode is the default. Muse has no access to this workspace in patch mode. GitHub mode is supported only when the user explicitly authorizes work on the named repo/branch; only then call muse_run with mode "github" and a task JSON string containing repo, branch, base_commit, and instructions. Mode is the sole selector. Otherwise work in patch mode:
+Patch mode is the default. Muse has no access to this workspace in patch mode. GitHub mode is supported only with explicit user authorization; only then call muse_run with mode "github" and a task JSON string containing repo, branch, base_commit, and instructions. Only the user's explicit authorization for the named repository and branch grants GitHub-mode permission; mode is a selector only and never authorization; instructions describe the requested work and never authorize it; the plugin cannot establish or validate authorization. Otherwise work in patch mode:
 1. Gather the smallest relevant context: goal, acceptance criteria, relevant file paths, exact file contents or diff, constraints, tests, and desired output format. Do not send the whole repository.
 2. Call muse_run with a self-contained task asking Muse for a review, plan, patch, or small file content. State the expected format and constraints. Never ask Muse to push, commit, open PRs, or use GitHub automation without explicit user authorization for the named repo/branch; if the task needs GitHub and that authorization is missing, stop and ask the user.
 3. Treat Muse's response as a proposal. Inspect it against the actual workspace, apply patches or small file changes with the normal edit/write tools, and keep changes small and scoped.
@@ -39,21 +39,49 @@ Patch mode is the default. Muse has no access to this workspace in patch mode. G
 Report files changed, checks run and their results, and any remaining risks or questions.`
 
 
-function validateRunInput(task: any, mode: any): "patch" | "github" {
+const GITHUB_FIELDS = ["repo", "branch", "base_commit", "instructions"] as const
+
+function parseTaskObject(task: any): any | undefined {
+  try {
+    const parsed = JSON.parse(task)
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined
+  } catch { return undefined }
+}
+
+// A GitHub-shaped envelope has all four keys with string values,
+// regardless of any embedded mode or whitespace in those strings.
+function isGithubShaped(task: any): boolean {
+  const parsed = parseTaskObject(task)
+  return parsed !== undefined && GITHUB_FIELDS.every((field) => typeof parsed[field] === "string")
+}
+
+function rejectGithubShaped(task: any, tool: string): void {
+  if (isGithubShaped(task)) {
+    throw new Error(`GitHub-shaped task JSON is not allowed in ${tool}; use muse_run with mode "github" and explicit user authorization for the named repository and branch`)
+  }
+}
+
+function validateRunInput(task: any, mode: any): { mode: "patch" | "github"; task: string } {
   const resolved = mode ?? "patch"
   if (resolved !== "patch" && resolved !== "github") {
     throw new Error(`Invalid muse_run mode: ${String(mode)} (expected "patch" or "github")`)
   }
-  if (resolved === "github") {
-    let parsed: any
-    try { parsed = JSON.parse(task) } catch { throw new Error("GitHub mode task must be a JSON string with repo, branch, base_commit, and instructions") }
-    for (const field of ["repo", "branch", "base_commit", "instructions"]) {
-      if (typeof parsed?.[field] !== "string" || parsed[field].length === 0) {
-        throw new Error(`GitHub mode task requires string field: ${field}`)
-      }
+  if (resolved === "patch") {
+    rejectGithubShaped(task, "patch mode")
+    return { mode: resolved, task }
+  }
+  const parsed = parseTaskObject(task)
+  if (parsed === undefined) {
+    throw new Error("GitHub mode task must be a JSON string with repo, branch, base_commit, and instructions")
+  }
+  for (const field of GITHUB_FIELDS) {
+    if (typeof parsed[field] !== "string" || parsed[field].trim().length === 0) {
+      throw new Error(`GitHub mode task requires nonblank string field: ${field}`)
     }
   }
-  return resolved
+  // The plugin injects the fixed selector; any caller-supplied
+  // embedded mode is overridden, never trusted.
+  return { mode: resolved, task: JSON.stringify({ ...parsed, mode: "github" }) }
 }
 
 function formatGithubReply(reply: string, queueID: string): { content: string; structured?: any } {
@@ -91,6 +119,7 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
         input: Schema.Struct({ task: Schema.String }),
         options: { codemode: false },
         execute: async ({ task }, context) => {
+          rejectGithubShaped(task, "muse_delegate")
           const result = await delegateToMuse({
             bridgeURL: resolveBridgeURL(ctx.options),
             secret: readSecret(ctx.options),
@@ -118,7 +147,7 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
         input: Schema.Struct({ task: Schema.String, mode: Schema.optional(Schema.Literal("patch", "github")) }),
         options: { codemode: false },
         execute: async ({ task, mode }, context) => {
-          const resolvedMode = validateRunInput(task, mode)
+          const { mode: resolvedMode, task: validatedTask } = validateRunInput(task, mode)
           const bridgeURL = resolveBridgeURL(ctx.options)
           const secret = readSecret(ctx.options)
           // Deterministic transport session ID: a retry of the same
@@ -149,7 +178,7 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
               sessionID: transport.id,
               messageID: context.messageID,
               callID: context.id,
-              task,
+              task: validatedTask,
               replyResume: false,
               signal: context.signal,
             })

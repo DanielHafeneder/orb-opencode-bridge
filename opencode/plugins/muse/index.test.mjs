@@ -103,8 +103,11 @@ test("setup registers muse-developer agent and both tools", async () => {
   assert.deepEqual(calls.tools[0].input, { fields: { task: "string" } })
   assert.deepEqual(calls.tools[1].input, { fields: { task: "string", mode: { optional: { literal: ["patch", "github"] } } } })
   assert.match(calls.agents[0].agent.instructions, /Patch mode is the default/)
-  assert.match(calls.agents[0].agent.instructions, /explicitly authorizes work on the named repo\/branch/)
-  assert.match(calls.tools[1].description, /mode is the sole selector/)
+  assert.match(calls.agents[0].agent.instructions, /explicit authorization for the named repository and branch/)
+  assert.match(calls.agents[0].agent.instructions, /instructions describe the requested work and never authorize/)
+  assert.match(calls.agents[0].agent.instructions, /plugin cannot establish or validate authorization/)
+  assert.match(calls.tools[1].description, /mode is a selector only and never authorization/)
+  assert.match(calls.tools[1].description, /plugin cannot establish or validate authorization/)
   for (const tool of calls.tools) {
     assert.equal(tool.options.codemode, false)
     assert.equal(typeof tool.execute, "function")
@@ -233,7 +236,7 @@ test("muse_run github mode formats structured result", async () => {
     assert.equal(result.metadata.commit_sha, "abc123"); assert.equal(bridge.requests.length, 1)
     const queued = JSON.parse(bridge.requests[0].body.text)
     assert.equal(queued.repo, "o/r"); assert.equal(queued.branch, "feat/x")
-    assert.equal(queued.base_commit, "base"); assert.equal(queued.instructions, "Do it")
+    assert.equal(queued.base_commit, "base"); assert.equal(queued.instructions, "Do it"); assert.equal(queued.mode, "github")
     assert.deepEqual(calls.removed, [{ sessionID: transportID }])
   } finally { await bridge.close() }
 })
@@ -259,6 +262,52 @@ test("muse_run rejects invalid mode and github inputs before queueing", async ()
   await assert.rejects(run.execute({ task: "not json", mode: "github" }, toolContext), /JSON string/)
   await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x" }), mode: "github" }, toolContext), /base_commit/)
   await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: 1, instructions: "x" }), mode: "github" }, toolContext), /base_commit/)
+  assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0)
+})
+
+test("github mode overrides caller-supplied embedded mode", async () => {
+  for (const embedded of [undefined, "patch", "github", "auto"]) {
+    const bridge = await bridgeServer((_req, res) => { res.writeHead(202, {"Content-Type":"application/json"}); res.end('{"queued":"q-gh2","duplicate":false}') })
+    const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+    const reply = JSON.stringify({ commit_sha: "abc", branch: "feat/x", message: "feat: x" })
+    const events = (async function* () { yield syntheticEvent(transportID, "q-gh2", reply) })()
+    try {
+      const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
+      const run = calls.tools.find((t) => t.name === "muse_run")
+      const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it", ...(embedded === undefined ? {} : { mode: embedded }) })
+      await run.execute({ task, mode: "github" }, toolContext)
+      assert.equal(JSON.parse(bridge.requests[0].body.text).mode, "github")
+    } finally { await bridge.close() }
+  }
+})
+
+test("patch, omitted mode and delegate reject github-shaped JSON before bridge", async () => {
+  const { ctx, calls } = fakeCtx(); await setupMuse(ctx, FakeSchema)
+  const run = calls.tools.find((t) => t.name === "muse_run")
+  const delegate = calls.tools.find((t) => t.name === "muse_delegate")
+  for (const embedded of [undefined, "patch", "github", "auto"]) {
+    const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it", ...(embedded === undefined ? {} : { mode: embedded }) })
+    await assert.rejects(run.execute({ task }, toolContext), /GitHub-shaped/)
+    await assert.rejects(run.execute({ task, mode: "patch" }, toolContext), /GitHub-shaped/)
+    await assert.rejects(delegate.execute({ task }, toolContext), /GitHub-shaped/)
+  }
+  const blank = JSON.stringify({ repo: " ", branch: "feat/x", base_commit: "base", instructions: "Do it" })
+  await assert.rejects(run.execute({ task: blank, mode: "patch" }, toolContext), /GitHub-shaped/)
+  await assert.rejects(delegate.execute({ task: blank }, toolContext), /GitHub-shaped/)
+  assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0)
+})
+
+test("github mode rejects malformed, nonobject and blank fields before queueing", async () => {
+  const { ctx, calls } = fakeCtx(); await setupMuse(ctx, FakeSchema)
+  const run = calls.tools.find((t) => t.name === "muse_run")
+  await assert.rejects(run.execute({ task: "[]", mode: "github" }, toolContext), /JSON string/)
+  await assert.rejects(run.execute({ task: '"x"', mode: "github" }, toolContext), /JSON string/)
+  await assert.rejects(run.execute({ task: "null", mode: "github" }, toolContext), /JSON string/)
+  for (const field of ["repo", "branch", "base_commit", "instructions"]) {
+    const obj = { repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" }
+    obj[field] = "  "
+    await assert.rejects(run.execute({ task: JSON.stringify(obj), mode: "github" }, toolContext), new RegExp(field))
+  }
   assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0)
 })
 
