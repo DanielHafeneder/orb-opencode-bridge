@@ -16,21 +16,21 @@ import (
 	"time"
 )
 
-// Persistenter Replay-Schutz (Review e05b94b): Verwendete Nonces werden
-// in einer kleinen append-only JSONL-Datei im selben dedizierten Volume
-// wie die Queue gespeichert, damit ein Bridge-Neustart innerhalb des
-// Replay-Fensters (±5 Minuten) eine bereits verwendete Nonce weiterhin
-// ablehnt. Bewusst keine Datenbank: eine Datei, fsync vor Erfolgsantwort,
-// Eintraege laufen nach dem Replay-Fenster ab und werden kompaktiert.
+// Persistent replay protection (review e05b94b): used nonces are stored
+// in a small append-only JSONL file in the same dedicated volume
+// as the queue, so a bridge restart inside the
+// replay window (±5 minutes) still rejects an already used nonce.
+// Deliberately no database: one file, fsync before the success response,
+// entries expire after the replay window and get compacted.
 //
-// Gespeichert wird nur der SHA-256-Hash aus Rolle+Nonce, nie die Nonce
-// selbst und nie ein Secret/Prompt. Eine Nonce wird erst nach gueltiger
-// Signatur verbraucht (siehe Verifier.VerifyRequest), ein Angreifer
-// ohne Secret kann also auch persistent keine Nonces verbrennen.
-// Schlaegt das Schreiben fehl, wird der Request abgelehnt
-// (fail-closed), statt ihn ohne Replay-Schutz durchzulassen.
+// Only the SHA-256 hash of role+nonce is stored, never the nonce
+// itself and never a secret/prompt. A nonce is consumed only after a valid
+// signature (see Verifier.VerifyRequest), so an attacker
+// without the secret cannot burn nonces persistently either.
+// If writing fails, the request is rejected
+// (fail-closed) instead of letting it through without replay protection.
 //
-// Annahme: genau eine Bridge-Instanz pro Volume (wie bei der Queue).
+// Assumption: exactly one bridge instance per volume (as with the queue).
 type NonceStore struct {
 	mu         sync.Mutex
 	path       string
@@ -40,14 +40,14 @@ type NonceStore struct {
 	openAppend func(string) (logFile, error)
 	openTemp   func(string) (logFile, error)
 	renameFile func(string, string) error
-	entries    map[string]time.Time // hash -> Ablaufzeit
-	lines      int                  // Zeilen in der Datei (Kompaktierung)
+	entries    map[string]time.Time // hash -> expiry time
+	lines      int                  // lines in the file (compaction)
 	now        func() time.Time
 }
 
 type nonceRecord struct {
 	Hash    string `json:"h"`
-	Expires int64  `json:"exp"` // Unix-Sekunden
+	Expires int64  `json:"exp"` // Unix seconds
 }
 
 func nonceHash(role Role, nonce string) string {
@@ -55,12 +55,12 @@ func nonceHash(role Role, nonce string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// NewNonceStore oeffnet/lädt die Nonce-Datei. ":memory:"/leer = nur
-// Prozessspeicher (Tests). Beschaedigte vollstaendige Zeilen sind ein
-// Startfehler (kein Inhalt in der Meldung), eine abgerissene letzte
-// Zeile ohne Newline wird wie bei der Queue als Crash-Rest gekuerzt:
-// Sie wurde nie bestaetigt, der zugehoerige Request bekam keine
-// Erfolgsantwort.
+// NewNonceStore opens/loads the nonce file. ":memory:"/empty = process
+// memory only (tests). Corrupted complete lines are a
+// startup error (no content in the message); a torn final
+// line without a newline is truncated as a crash remnant, as with the queue:
+// it was never confirmed, and its request received no
+// success response.
 func NewNonceStore(path string) (*NonceStore, error) {
 	s := &NonceStore{path: path, persistent: path != "" && path != ":memory:", entries: make(map[string]time.Time), now: time.Now, openAppend: openAppendLog, openTemp: openTempLog, renameFile: os.Rename}
 	if !s.persistent {
@@ -68,7 +68,7 @@ func NewNonceStore(path string) (*NonceStore, error) {
 	}
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, fmt.Errorf("Nonce-Verzeichnis: %w", err)
+			return nil, fmt.Errorf("nonce directory: %w", err)
 		}
 	}
 	if err := s.load(); err != nil {
@@ -76,10 +76,10 @@ func NewNonceStore(path string) (*NonceStore, error) {
 	}
 	f, err := s.openAppend(path)
 	if err != nil {
-		return nil, fmt.Errorf("Nonce-Datei oeffnen: %w", err)
+		return nil, fmt.Errorf("open nonce file: %w", err)
 	}
 	s.file = f
-	// Abgelaufene Eintraege beim Start aus der Datei entfernen.
+	// Remove expired entries from the file at startup.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(s.now())
@@ -98,7 +98,7 @@ func (s *NonceStore) load() error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("Nonce-Datei lesen: %w", err)
+		return fmt.Errorf("read nonce file: %w", err)
 	}
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
@@ -123,13 +123,13 @@ func (s *NonceStore) load() error {
 					if !complete && errors.Is(rerr, io.EOF) {
 						return s.truncate(f, validEnd)
 					}
-					return fmt.Errorf("Nonce-Datei beschaedigt: Zeile %d", line)
+					return fmt.Errorf("nonce file corrupted: line %d", line)
 				}
 				if _, herr := hex.DecodeString(rec.Hash); herr != nil {
 					if !complete && errors.Is(rerr, io.EOF) {
 						return s.truncate(f, validEnd)
 					}
-					return fmt.Errorf("Nonce-Datei beschaedigt: Zeile %d", line)
+					return fmt.Errorf("nonce file corrupted: line %d", line)
 				}
 				exp := time.Unix(rec.Expires, 0)
 				if prev, ok := s.entries[rec.Hash]; !ok || exp.After(prev) {
@@ -141,7 +141,7 @@ func (s *NonceStore) load() error {
 					validEnd = offset
 				} else if errors.Is(rerr, io.EOF) {
 					if _, werr := f.WriteAt([]byte{'\n'}, offset+int64(len(raw))); werr != nil {
-						return fmt.Errorf("Nonce-Datei reparieren: %w", werr)
+						return fmt.Errorf("repair nonce file: %w", werr)
 					}
 					return f.Sync()
 				}
@@ -151,14 +151,14 @@ func (s *NonceStore) load() error {
 			return nil
 		}
 		if rerr != nil {
-			return fmt.Errorf("Nonce-Datei lesen: %w", rerr)
+			return fmt.Errorf("read nonce file: %w", rerr)
 		}
 	}
 }
 
 func (s *NonceStore) truncate(f *os.File, validEnd int64) error {
 	if err := f.Truncate(validEnd); err != nil {
-		return fmt.Errorf("Nonce-Crash-Rest kuerzen: %w", err)
+		return fmt.Errorf("truncate nonce crash remnant: %w", err)
 	}
 	return f.Sync()
 }
@@ -173,7 +173,7 @@ func (s *NonceStore) pruneLocked(now time.Time) {
 
 func (s *NonceStore) failStorage(err error) error {
 	if s.storageErr == nil {
-		s.storageErr = fmt.Errorf("persistenter Nonce-Speicher im Fehlerzustand: %v", err)
+		s.storageErr = fmt.Errorf("persistent nonce storage in error state: %v", err)
 	}
 	return s.storageErr
 }
@@ -182,14 +182,14 @@ func (s *NonceStore) storageCheckLocked() error {
 		return s.storageErr
 	}
 	if s.persistent && s.file == nil {
-		return s.failStorage(errors.New("Nonce-Datei nicht offen"))
+		return s.failStorage(errors.New("nonce file not open"))
 	}
 	return nil
 }
 
-// Consume meldet seen=true, wenn die Nonce dieser Rolle bereits
-// verbraucht wurde. Sonst wird sie persistent verbraucht (append +
-// fsync), bevor der Request weiterlaeuft.
+// Consume reports seen=true when the nonce of this role was already
+// consumed. Otherwise it is consumed persistently (append +
+// fsync) before the request proceeds.
 func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (seen bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -212,17 +212,17 @@ func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (s
 			werr = io.ErrShortWrite
 		}
 		if werr != nil {
-			return false, s.failStorage(fmt.Errorf("Nonce schreiben: %w", werr))
+			return false, s.failStorage(fmt.Errorf("write nonce: %w", werr))
 		}
 		if serr := s.file.Sync(); serr != nil {
-			return false, s.failStorage(fmt.Errorf("Nonce fsync: %w", serr))
+			return false, s.failStorage(fmt.Errorf("nonce fsync: %w", serr))
 		}
 		s.lines++
 	}
 	s.entries[h] = expires
-	// Datei klein halten: Eintraege leben max. ~10 Minuten, die
-	// Rate-Limit begrenzt die Zahl. Kompaktieren, sobald die Datei
-	// deutlich mehr Zeilen als gueltige Eintraege hat.
+	// Keep the file small: entries live at most ~10 minutes, and the
+	// rate limit bounds their number. Compact as soon as the file
+	// has clearly more lines than valid entries.
 	if s.persistent && s.lines > 1024 && s.lines > 2*len(s.entries) {
 		if cerr := s.compactLocked(); cerr != nil {
 			return false, cerr
@@ -231,8 +231,8 @@ func (s *NonceStore) Consume(role Role, nonce string, expires, now time.Time) (s
 	return false, nil
 }
 
-// compactLocked schreibt nur gueltige Eintraege neu (Temp + fsync +
-// atomares Rename). Caller haelt s.mu.
+// compactLocked rewrites only valid entries (temp file + fsync +
+// atomic rename). The caller holds s.mu.
 func (s *NonceStore) compactLocked() error {
 	if err := s.storageCheckLocked(); err != nil {
 		return err
@@ -281,11 +281,11 @@ func (s *NonceStore) compactLocked() error {
 	s.file = nil
 	if err := s.renameFile(tmp, s.path); err != nil {
 		os.Remove(tmp)
-		return s.failStorage(fmt.Errorf("Nonce-Snapshot umbenennen: %w", err))
+		return s.failStorage(fmt.Errorf("rename nonce snapshot: %w", err))
 	}
 	nf, err := s.openAppend(s.path)
 	if err != nil {
-		return s.failStorage(fmt.Errorf("Nonce-Datei nach Kompaktierung oeffnen: %w", err))
+		return s.failStorage(fmt.Errorf("open nonce file after compaction: %w", err))
 	}
 	s.file = nf
 	s.lines = len(hashes)
@@ -299,17 +299,17 @@ func (s *NonceStore) Close() error {
 		err := s.file.Close()
 		s.file = nil
 		if s.persistent && s.storageErr == nil {
-			s.storageErr = errors.New("persistenter Nonce-Speicher im Fehlerzustand: geschlossen")
+			s.storageErr = errors.New("persistent nonce storage in error state: closed")
 		}
 		return err
 	}
 	if s.persistent && s.storageErr == nil {
-		s.storageErr = errors.New("persistenter Nonce-Speicher im Fehlerzustand: geschlossen")
+		s.storageErr = errors.New("persistent nonce storage in error state: closed")
 	}
 	return nil
 }
 
-// Count ist fuer Tests.
+// Count is for tests.
 func (s *NonceStore) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

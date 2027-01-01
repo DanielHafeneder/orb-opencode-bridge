@@ -10,74 +10,85 @@ func TestValidateBindHost(t *testing.T) {
 	ok := []string{"127.0.0.1", "::1", "localhost"}
 	for _, h := range ok {
 		if err := ValidateBindHost(h); err != nil {
-			t.Errorf("%s sollte erlaubt sein: %v", h, err)
+			t.Errorf("%s should be allowed: %v", h, err)
 		}
 	}
 	blocked := []string{"0.0.0.0", "::", "192.168.1.50", "8.8.8.8", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1", "example.com", ""}
 	for _, h := range blocked {
 		if err := ValidateBindHost(h); err == nil {
-			t.Errorf("%s sollte verboten sein", h)
+			t.Errorf("%s should be blocked", h)
 		}
 	}
 }
 
 func TestConfigValidate(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+		cfg := testConfig()
+		cfg.MaxBodyBytes = 1024
+		cfg.MaxQueueItems = 100
+		cfg.MaxAttempts = 3
+		cfg.RatePerMinute = 120
+		return cfg
 	}
 	if err := base().Validate(); err != nil {
 		t.Fatal(err)
 	}
 	c := base()
-	c.ClaudeSecret = "zu-kurz"
+	c.MuseSecret = "too-short"
 	if err := c.Validate(); err == nil {
-		t.Fatal("kurzes Secret akzeptiert")
+		t.Fatal("short secret accepted")
 	}
 	c = base()
 	c.OpenCodeURL = "http://user:pass@127.0.0.1:4096"
 	if err := c.Validate(); err == nil {
-		t.Fatal("Zugangsdaten in OPENCODE_URL akzeptiert")
+		t.Fatal("credentials in OPENCODE_URL accepted")
 	}
 	c = base()
 	c.OpenCodeURL = "ftp://127.0.0.1"
 	if err := c.Validate(); err == nil {
-		t.Fatal("ftp-URL akzeptiert")
+		t.Fatal("ftp URL accepted")
 	}
 	c = base()
 	c.Port = 70000
 	if err := c.Validate(); err == nil {
-		t.Fatal("ungueltiger Port akzeptiert")
+		t.Fatal("invalid port accepted")
 	}
 }
 
-// OPENCODE_URL gesetzt => OPENCODE_SERVER_PASSWORD Pflicht. Fehlend
-// oder leer verweigert den Start, vorhanden ist ok, ohne URL ist
-// kein Passwort noetig (reiner Queue-Betrieb).
+// OPENCODE_URL set => OPENCODE_SERVER_PASSWORD required. Missing
+// or empty refuses startup, present is ok, without a URL
+// no password is needed (queue-only operation).
 func TestOpenCodePasswordRequiredWithURL(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120, OpenCodeURL: "http://127.0.0.1:4096"}
+		cfg := testConfig()
+		cfg.OpenCodeURL = "http://127.0.0.1:4096"
+		cfg.MaxBodyBytes = 1024
+		cfg.MaxQueueItems = 100
+		cfg.MaxAttempts = 3
+		cfg.RatePerMinute = 120
+		return cfg
 	}
 	for _, pass := range []string{"", "   "} {
 		c := base()
 		c.OpenCodePass = pass
 		err := c.Validate()
 		if err == nil {
-			t.Fatalf("OPENCODE_URL ohne Passwort (%q) akzeptiert", pass)
+			t.Fatalf("OPENCODE_URL without password (%q) accepted", pass)
 		}
 		if !strings.Contains(err.Error(), "OPENCODE_SERVER_PASSWORD") {
-			t.Fatalf("Fehlermeldung nennt Variable nicht: %v", err)
+			t.Fatalf("error message does not name the variable: %v", err)
 		}
 	}
 	c := base()
-	c.OpenCodePass = "test-passwort-marker"
+	c.OpenCodePass = "test-password-marker"
 	if err := c.Validate(); err != nil {
-		t.Fatalf("mit Passwort abgelehnt: %v", err)
+		t.Fatalf("rejected with password: %v", err)
 	}
 	c = base()
 	c.OpenCodeURL = ""
 	c.OpenCodePass = ""
 	if err := c.Validate(); err != nil {
-		t.Fatalf("Queue-Betrieb ohne URL/Passwort abgelehnt: %v", err)
+		t.Fatalf("queue operation without URL/password rejected: %v", err)
 	}
 }
 
@@ -87,18 +98,18 @@ func TestLoadConfigFromEnv(t *testing.T) {
 	t.Setenv("BRIDGE_MUSE_BEARER_TOKEN", testMuseBearerToken)
 	t.Setenv("BRIDGE_HOST", "127.0.0.1")
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096/")
-	t.Setenv("OPENCODE_SERVER_PASSWORD", "test-passwort")
+	t.Setenv("OPENCODE_SERVER_PASSWORD", "test-password")
 	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Host != "127.0.0.1" || cfg.OpenCodeURL != "http://127.0.0.1:4096" {
-		t.Fatalf("Config falsch: %+v", cfg)
+		t.Fatalf("config wrong: %+v", cfg)
 	}
 }
 
-// LoadConfig verweigert den Start, wenn OPENCODE_URL gesetzt, aber
-// kein Passwort in der Umgebung ist.
+// LoadConfig refuses startup when OPENCODE_URL is set but
+// no password is in the environment.
 func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
 	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
@@ -106,32 +117,37 @@ func TestLoadConfigRejectsURLWithoutPassword(t *testing.T) {
 	t.Setenv("OPENCODE_URL", "http://127.0.0.1:4096")
 	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
 	if _, err := LoadConfig(); err == nil {
-		t.Fatal("LoadConfig ohne OpenCode-Passwort akzeptiert")
+		t.Fatal("LoadConfig without OpenCode password accepted")
 	}
 }
 
-// Ressourcenbegrenzung: ungueltige Kombinationen werden abgelehnt,
-// Defaults kommen aus der Umgebung.
+// Resource limits: invalid combinations are rejected,
+// defaults come from the environment.
 func TestConfigQueueResourceLimits(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret, OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024, MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+		cfg := testConfig()
+		cfg.MaxBodyBytes = 1024
+		cfg.MaxQueueItems = 100
+		cfg.MaxAttempts = 3
+		cfg.RatePerMinute = 120
+		return cfg
 	}
 	c := base()
-	c.MaxStoredQueueItems = 50 // kleiner als aktive Grenze
+	c.MaxStoredQueueItems = 50 // smaller than the active limit
 	if err := c.Validate(); err == nil {
-		t.Fatal("MaxStored < MaxQueueItems akzeptiert")
+		t.Fatal("MaxStored < MaxQueueItems accepted")
 	}
 	c = base()
-	c.MaxQueueLogBytes = 1024 // zu klein
+	c.MaxQueueLogBytes = 1024 // too small
 	if err := c.Validate(); err == nil {
-		t.Fatal("zu kleine Log-Grenze akzeptiert")
+		t.Fatal("too small log limit accepted")
 	}
 	c = base()
 	c.MaxStoredQueueItems = 20000
 	c.MaxQueueLogBytes = 64 * 1024 * 1024
 	c.DeadLetterRetention = 30 * 24 * time.Hour
 	if err := c.Validate(); err != nil {
-		t.Fatalf("gueltige Grenzen abgelehnt: %v", err)
+		t.Fatalf("valid limits rejected: %v", err)
 	}
 	t.Setenv("BRIDGE_MUSE_HMAC_SECRET", testSecret)
 	t.Setenv("BRIDGE_OPENCODE_HMAC_SECRET", testOpenCodeSecret)
@@ -145,12 +161,12 @@ func TestConfigQueueResourceLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.MaxStoredQueueItems != 12345 || cfg.MaxQueueLogBytes != 33554432 {
-		t.Fatalf("Env-Grenzen falsch: %+v", cfg)
+		t.Fatalf("env limits wrong: %+v", cfg)
 	}
 	if cfg.DeadLetterRetention != 14*24*time.Hour {
-		t.Fatalf("Dead-Letter-Retention falsch: %v", cfg.DeadLetterRetention)
+		t.Fatalf("dead-letter retention wrong: %v", cfg.DeadLetterRetention)
 	}
 	if cfg.NoncePath() != cfg.DBPath+".nonces.jsonl" {
-		t.Fatalf("Nonce-Pfad falsch: %s", cfg.NoncePath())
+		t.Fatalf("nonce path wrong: %s", cfg.NoncePath())
 	}
 }

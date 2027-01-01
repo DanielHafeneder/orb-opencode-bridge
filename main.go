@@ -1,6 +1,6 @@
-// Orb <-> OpenCode Bridge: direkter Webhook-Kanal zwischen Orb und
-// OpenCode auf Bros Mini-PC, ohne Telegram. Nur localhost/Tailscale,
-// jede Nachricht HMAC-signiert. Siehe README.md.
+// Muse <-> OpenCode Bridge: direct webhook channel between Muse and
+// OpenCode on the mini PC, no Telegram. Loopback/Tailscale only,
+// every message HMAC-signed. See README.md.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/DanielHafeneder/orb-opencode-bridge/internal/bridge"
+	"github.com/DanielHafeneder/muse-opencode-bridge/internal/bridge"
 )
 
 func main() {
@@ -31,36 +31,36 @@ func main() {
 		err = serve(log)
 	case "healthcheck":
 		err = healthcheck()
-	case "send-orb":
-		// OpenCode -> Orb: bridge send-orb "Text"
-		err = cliSend(bridge.DirToOrb, strings.Join(os.Args[2:], " "))
+	case "send-muse":
+		// OpenCode -> Muse: bridge send-muse "text"
+		err = cliSend(bridge.DirToMuse, strings.Join(os.Args[2:], " "))
 	case "send-opencode":
-		// Orb -> OpenCode: bridge send-opencode "Prompt"
+		// Muse -> OpenCode: bridge send-opencode "prompt"
 		err = cliSend(bridge.DirToOpenCode, strings.Join(os.Args[2:], " "))
 	case "poll":
-		// bridge poll [to_orb] -- Muse darf nur to_orb abholen.
-		dir := bridge.DirToOrb
+		// bridge poll [to_muse] -- Muse may only poll to_muse.
+		dir := bridge.DirToMuse
 		if len(os.Args) > 2 {
 			dir = os.Args[2]
 		}
-		if dir != bridge.DirToOrb {
-			err = errors.New("poll ist nur fuer to_orb erlaubt")
+		if dir != bridge.DirToMuse {
+			err = errors.New("poll is only allowed for to_muse")
 		} else {
 			err = cliPoll(dir)
 		}
 	case "ack":
 		if len(os.Args) < 3 {
-			err = errors.New("Verwendung: bridge ack <id>")
+			err = errors.New("usage: bridge ack <id>")
 		} else {
 			err = cliAck(os.Args[2])
 		}
 	case "compact":
 		err = cliCompact()
 	default:
-		err = fmt.Errorf("unbekannter Befehl %q (serve|healthcheck|send-orb|send-opencode|poll|ack|compact)", cmd)
+		err = fmt.Errorf("unknown command %q (serve|healthcheck|send-muse|send-opencode|poll|ack|compact)", cmd)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Fehler:", err)
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 }
@@ -75,7 +75,7 @@ func serve(log *slog.Logger) error {
 		return err
 	}
 	defer q.Close()
-	// Persistenter Replay-Schutz im selben Volume wie die Queue.
+	// Persistent replay protection in the same volume as the queue.
 	nonces, err := bridge.NewNonceStore(cfg.NoncePath())
 	if err != nil {
 		return err
@@ -101,14 +101,14 @@ func serve(log *slog.Logger) error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      150 * time.Second, // synchrones Warten auf OpenCode
+		WriteTimeout:      150 * time.Second, // synchronous wait for OpenCode
 		IdleTimeout:       120 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go srv.RunWorker(ctx)
-	// Taegliche Kompaktierung des Queue-Logs.
+	// Daily compaction of the queue log.
 	go func() {
 		t := time.NewTicker(24 * time.Hour)
 		defer t.Stop()
@@ -118,7 +118,7 @@ func serve(log *slog.Logger) error {
 				return
 			case <-t.C:
 				if err := q.Compact(); err != nil {
-					log.Warn("Kompaktierung fehlgeschlagen", "err", err.Error())
+					log.Warn("compaction failed", "err", err.Error())
 				}
 			}
 		}
@@ -126,12 +126,12 @@ func serve(log *slog.Logger) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("Bridge laeuft", "addr", cfg.Addr(), "opencode", cfg.OpenCodeURL != "", "db", cfg.DBPath)
+		log.Info("bridge running", "addr", cfg.Addr(), "opencode", cfg.OpenCodeURL != "", "db", cfg.DBPath)
 		errCh <- httpSrv.ListenAndServe()
 	}()
 	select {
 	case <-ctx.Done():
-		log.Info("Fahre herunter ...")
+		log.Info("shutting down ...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return httpSrv.Shutdown(shutdownCtx)
@@ -143,10 +143,10 @@ func serve(log *slog.Logger) error {
 	}
 }
 
-// bridgeClientFromEnv liest das Secret der jeweiligen Rolle. Muse-CLI
-// (send-opencode/poll/ack) nutzt BRIDGE_MUSE_HMAC_SECRET, die
-// OpenCode-Seite (send-orb) BRIDGE_OPENCODE_HMAC_SECRET. Kein gemeinsames
-// Secret mehr.
+// bridgeClientFromEnv reads the secret for the given role. The Muse CLI
+// (send-opencode/poll/ack) uses BRIDGE_MUSE_HMAC_SECRET, the
+// OpenCode side (send-muse) uses BRIDGE_OPENCODE_HMAC_SECRET. No shared
+// secret anymore.
 func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
 	base := strings.TrimRight(os.Getenv("BRIDGE_URL"), "/")
 	if base == "" {
@@ -158,7 +158,7 @@ func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
 	}
 	secret := os.Getenv(varName)
 	if len(secret) < 32 {
-		return nil, errors.New(varName + " fehlt/zu kurz")
+		return nil, errors.New(varName + " is missing or too short")
 	}
 	return bridge.NewClient(base, secret), nil
 }
@@ -166,18 +166,18 @@ func bridgeClientFromEnv(role bridge.Role) (*bridge.Client, error) {
 func printResult(code int, raw json.RawMessage) error {
 	fmt.Printf("HTTP %d\n%s\n", code, string(raw))
 	if code < 200 || code >= 300 {
-		return fmt.Errorf("Bridge antwortete mit %d", code)
+		return fmt.Errorf("bridge answered with %d", code)
 	}
 	return nil
 }
 
 func cliSend(direction, text string) error {
 	if strings.TrimSpace(text) == "" {
-		return errors.New("Text/Prompt fehlt")
+		return errors.New("text/prompt is missing")
 	}
 	role := bridge.RoleOpenCode
 	if direction == bridge.DirToOpenCode {
-		role = bridge.RoleClaude
+		role = bridge.RoleMuse
 	}
 	c, err := bridgeClientFromEnv(role)
 	if err != nil {
@@ -185,7 +185,7 @@ func cliSend(direction, text string) error {
 	}
 	ctx := context.Background()
 	if direction == bridge.DirToOpenCode {
-		code, raw, err := c.Do(ctx, http.MethodPost, "/webhook/orb", map[string]any{"kind": "prompt", "prompt": text})
+		code, raw, err := c.Do(ctx, http.MethodPost, "/webhook/muse", map[string]any{"kind": "prompt", "prompt": text})
 		if err != nil {
 			return err
 		}
@@ -199,7 +199,7 @@ func cliSend(direction, text string) error {
 }
 
 func cliPoll(direction string) error {
-	c, err := bridgeClientFromEnv(bridge.RoleClaude)
+	c, err := bridgeClientFromEnv(bridge.RoleMuse)
 	if err != nil {
 		return err
 	}
@@ -211,7 +211,7 @@ func cliPoll(direction string) error {
 }
 
 func cliAck(id string) error {
-	c, err := bridgeClientFromEnv(bridge.RoleClaude)
+	c, err := bridgeClientFromEnv(bridge.RoleMuse)
 	if err != nil {
 		return err
 	}
@@ -222,8 +222,8 @@ func cliAck(id string) error {
 	return printResult(code, raw)
 }
 
-// cliCompact ist eine rein lokale Host-Verwaltung (direkter DB-Zugriff),
-// keine HTTP-Route und fuer Muse ueber das Netz nicht erreichbar.
+// cliCompact is purely local host administration (direct DB access),
+// not an HTTP route and not reachable by Muse over the network.
 func cliCompact() error {
 	cfg, err := bridge.LoadConfig()
 	if err != nil {
@@ -237,7 +237,7 @@ func cliCompact() error {
 	if err := q.Compact(); err != nil {
 		return err
 	}
-	fmt.Println("Queue-Log kompaktiert:", cfg.DBPath)
+	fmt.Println("queue log compacted:", cfg.DBPath)
 	return nil
 }
 

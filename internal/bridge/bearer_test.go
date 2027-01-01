@@ -47,28 +47,28 @@ func bearerReq(t *testing.T, ts *httptest.Server, method, path, auth, body strin
 func TestBearerHappyAndRoleLimits(t *testing.T) {
 	ts, q, _ := newTestServer(t, testConfig(), nil)
 	auth := "Bearer " + testMuseBearerToken
-	code, _ := bearerReq(t, ts, "POST", "/webhook/orb", auth, `{"kind":"prompt","prompt":"Aufgabe"}`, nil)
-	mustCode(t, code, 202, "bearer orb")
-	// OpenCode-Ergebnis per HMAC, dann bearer claim/ack
+	code, _ := bearerReq(t, ts, "POST", "/webhook/muse", auth, `{"kind":"prompt","prompt":"task"}`, nil)
+	mustCode(t, code, 202, "bearer token prompt")
+	// OpenCode result via HMAC, then bearer claim
 	oc := ocClient(ts)
-	code2, _, _ := oc.Do(t.Context(), "POST", "/webhook/opencode", map[string]any{"kind": "result", "text": "fertig", "session_id": "ses-bearer-test"})
-	mustCode(t, code2, 202, "opencode hmac weiter")
-	code, raw := bearerReq(t, ts, "POST", "/queue/claim", auth, `{"direction":"to_orb"}`, nil)
-	mustCode(t, code, 200, "bearer claim")
-	if !strings.Contains(raw, "fertig") {
-		t.Fatalf("claim ohne Ergebnis: %s", raw)
+	code2, _, _ := oc.Do(t.Context(), "POST", "/webhook/opencode", map[string]any{"kind": "result", "text": "done", "session_id": "ses-bearer-test"})
+	mustCode(t, code2, 202, "opencode hmac still works")
+	code, raw := bearerReq(t, ts, "POST", "/queue/claim", auth, `{"direction":"to_muse"}`, nil)
+	mustCode(t, code, 200, "bearer token claim")
+	if !strings.Contains(raw, "done") {
+		t.Fatalf("claim without result: %s", raw)
 	}
-	// Verboten: to_opencode claim, opencode route, admin
+	// Forbidden: to_opencode claim, opencode route, admin
 	code, _ = bearerReq(t, ts, "POST", "/queue/claim", auth, `{"direction":"to_opencode"}`, nil)
-	mustCode(t, code, 403, "bearer claim to_opencode")
+	mustCode(t, code, 403, "bearer token to_opencode")
 	code, _ = bearerReq(t, ts, "POST", "/webhook/opencode", auth, `{"kind":"result","text":"x"}`, nil)
-	mustCode(t, code, 403, "bearer opencode route")
+	mustCode(t, code, 403, "bearer token opencode route")
 	code, _ = bearerReq(t, ts, "GET", "/queue", auth, `{}`, nil)
-	mustCode(t, code, 404, "bearer admin queue list")
-	code, _ = bearerReq(t, ts, "GET", "/webhook/orb", auth, `{}`, nil)
-	mustCode(t, code, 405, "bearer falsche Methode")
-	if len(q.List(DirToOrb, StatusPending, 10)) != 0 {
-		t.Fatal("unerwartete to_orb pending")
+	mustCode(t, code, 404, "bearer token queue list")
+	code, _ = bearerReq(t, ts, "GET", "/webhook/muse", auth, `{}`, nil)
+	mustCode(t, code, 405, "bearer token wrong method")
+	if len(q.List(DirToMuse, StatusPending, 10)) != 0 {
+		t.Fatal("unexpected to_muse pending")
 	}
 }
 
@@ -79,73 +79,73 @@ func TestBearerRejectedAndNoDowngrade(t *testing.T) {
 		name, auth string
 		extra      map[string]string
 	}{
-		{"fehlend", "", nil},
-		{"falsch", "Bearer falsches-token-0123456789abcdef-XYZ_abc", nil},
-		{"opencode-secret-als-bearer", "Bearer " + testOpenCodeSecret, nil},
-		{"muse-hmac-als-bearer", "Bearer " + testSecret, nil},
+		{"missing", "", nil},
+		{"wrong", "Bearer wrong-bearer-token-0123456789abcdef-XYZ_xyz", nil},
+		{"opencode-secret-as-bearer", "Bearer " + testOpenCodeSecret, nil},
+		{"muse-hmac-as-bearer", "Bearer " + testSecret, nil},
 		{"basic", "Basic " + testMuseBearerToken, nil},
-		{"ohne-nonce", "Bearer " + testMuseBearerToken, map[string]string{HeaderNonce: ""}},
-		{"ohne-ts", "Bearer " + testMuseBearerToken, map[string]string{HeaderTimestamp: ""}},
-		{"alt-ts", "Bearer " + testMuseBearerToken, map[string]string{HeaderTimestamp: "1000000000"}},
+		{"without-nonce", "Bearer " + testMuseBearerToken, map[string]string{HeaderNonce: ""}},
+		{"without-ts", "Bearer " + testMuseBearerToken, map[string]string{HeaderTimestamp: ""}},
+		{"old-ts", "Bearer " + testMuseBearerToken, map[string]string{HeaderTimestamp: "1000000000"}},
 	}
 	for _, c := range cases {
-		code, raw := bearerReq(t, ts, "POST", "/webhook/orb", c.auth, body, c.extra)
+		code, raw := bearerReq(t, ts, "POST", "/webhook/muse", c.auth, body, c.extra)
 		mustCode(t, code, 401, c.name)
 		if strings.Contains(raw, testMuseBearerToken) {
-			t.Fatalf("%s: Token in Antwort", c.name)
+			t.Fatalf("%s: token in response", c.name)
 		}
 	}
-	// Kein Downgrade: falscher Bearer + gueltige HMAC-Signatur => 401.
+	// No downgrade: wrong bearer token plus a valid HMAC signature => 401.
 	nonce := "downgrade-nonce-12345678"
 	tsUnix := time.Now().Unix()
-	sig := SignRequest(testSecret, "POST", "/webhook/orb", tsUnix, nonce, []byte(body))
-	code, _ := bearerReq(t, ts, "POST", "/webhook/orb", "Bearer falsches-token-0123456789abcdef-XYZ_abc", body,
+	sig := SignRequest(testSecret, "POST", "/webhook/muse", tsUnix, nonce, []byte(body))
+	code, _ := bearerReq(t, ts, "POST", "/webhook/muse", "Bearer wrong-bearer-token-0123456789abcdef-XYZ_xyz", body,
 		map[string]string{HeaderNonce: nonce, HeaderTimestamp: strconv.FormatInt(tsUnix, 10), HeaderSignature: sig})
-	mustCode(t, code, 401, "kein Downgrade falscher Bearer + HMAC")
-	// Gemischt: gueltiger Bearer + Signatur-Header => 401.
-	code, _ = bearerReq(t, ts, "POST", "/webhook/orb", "Bearer "+testMuseBearerToken, body,
+	mustCode(t, code, 401, "no downgrade with wrong bearer token and HMAC")
+	// Mixed: valid bearer token plus a signature header => 401.
+	code, _ = bearerReq(t, ts, "POST", "/webhook/muse", "Bearer "+testMuseBearerToken, body,
 		map[string]string{HeaderSignature: sig})
-	mustCode(t, code, 401, "gemischte Auth")
-	// Replay: gleiche Nonce zweimal => zweites 401.
+	mustCode(t, code, 401, "mixed auth")
+	// Replay: the same nonce twice => the second one gets 401.
 	extra := map[string]string{HeaderNonce: "replay-nonce-1234567890"}
-	code, _ = bearerReq(t, ts, "POST", "/webhook/orb", "Bearer "+testMuseBearerToken, body, extra)
-	mustCode(t, code, 202, "bearer erste")
-	code, _ = bearerReq(t, ts, "POST", "/webhook/orb", "Bearer "+testMuseBearerToken, body, extra)
-	mustCode(t, code, 401, "bearer replay")
+	code, _ = bearerReq(t, ts, "POST", "/webhook/muse", "Bearer "+testMuseBearerToken, body, extra)
+	mustCode(t, code, 202, "bearer token first use")
+	code, _ = bearerReq(t, ts, "POST", "/webhook/muse", "Bearer "+testMuseBearerToken, body, extra)
+	mustCode(t, code, 401, "bearer token replay")
 }
 
 func TestBearerConfigValidation(t *testing.T) {
 	base := func() *Config { return testConfig() }
-	for _, tok := range []string{"", "kurz", strings.Repeat("a", 42), strings.Repeat("a", 43) + "!", " " + strings.Repeat("a", 50)} {
+	for _, tok := range []string{"", "short", strings.Repeat("a", 42), strings.Repeat("a", 43) + "!", " " + strings.Repeat("a", 50)} {
 		c := base()
 		c.MuseBearerToken = tok
 		if err := c.Validate(); err == nil {
-			t.Fatalf("Token %q akzeptiert", tok)
+			t.Fatalf("token %q accepted", tok)
 		} else if len(tok) > 20 && strings.Contains(err.Error(), tok) {
-			t.Fatal("Token in Fehlermeldung")
+			t.Fatal("token in error message")
 		}
 	}
 	c2 := base()
-	c2.ClaudeSecret = testMuseBearerToken
+	c2.MuseSecret = testMuseBearerToken
 	if err := c2.Validate(); err == nil {
-		t.Fatal("Token == Muse-HMAC akzeptiert")
+		t.Fatal("token == Muse HMAC accepted")
 	}
 	c2 = base()
 	c2.OpenCodeSecret = testMuseBearerToken
 	if err := c2.Validate(); err == nil {
-		t.Fatal("Token == OpenCode-HMAC akzeptiert")
+		t.Fatal("token == OpenCode HMAC accepted")
 	}
 	c := base()
 	c.OpenCodeURL = "http://127.0.0.1:4096"
 	c.OpenCodePass = testMuseBearerToken
 	if err := c.Validate(); err == nil {
-		t.Fatal("Token == OpenCode-Passwort akzeptiert")
+		t.Fatal("token == OpenCode password accepted")
 	}
 	if err := CheckBearerToken(testMuseBearerToken, "Bearer "+testMuseBearerToken); err != nil {
 		t.Fatal(err)
 	}
 	if err := CheckBearerToken("", "Bearer x"); err == nil {
-		t.Fatal("leeres konfiguriertes Token akzeptiert")
+		t.Fatal("empty configured token accepted")
 	}
 }
 
@@ -156,16 +156,16 @@ func TestBearerNotInLogs(t *testing.T) {
 	srv := NewServer(cfg, q, nil, slog.New(slog.NewTextHandler(&buf, nil)))
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	bearerReq(t, ts, "POST", "/webhook/orb", "Bearer "+testMuseBearerToken, `{"kind":"prompt","prompt":"geheim-marker"}`, nil)
-	bearerReq(t, ts, "POST", "/webhook/orb", "Bearer falsch-"+testMuseBearerToken, `{"kind":"prompt","prompt":"geheim-marker"}`, nil)
-	if strings.Contains(buf.String(), testMuseBearerToken) || strings.Contains(buf.String(), "geheim-marker") {
-		t.Fatalf("Token/Prompt im Log: %s", buf.String())
+	bearerReq(t, ts, "POST", "/webhook/muse", "Bearer "+testMuseBearerToken, `{"kind":"prompt","prompt":"secret-marker"}`, nil)
+	bearerReq(t, ts, "POST", "/webhook/muse", "Bearer wrong-"+testMuseBearerToken, `{"kind":"prompt","prompt":"secret-marker"}`, nil)
+	if strings.Contains(buf.String(), testMuseBearerToken) || strings.Contains(buf.String(), "secret-marker") {
+		t.Fatalf("token/prompt in log: %s", buf.String())
 	}
 }
 
-// Persistenter Nonce-Store-Fehler: Bearer-Request wird fail-closed
-// abgelehnt (401), nichts wird gequeued, auch nachfolgende Requests
-// bleiben abgelehnt (kein Weiterbetrieb ohne Replay-Schutz).
+// Persistent nonce store error: the bearer request is rejected
+// fail-closed (401), nothing is queued, and subsequent requests
+// stay rejected too (no continued operation without replay protection).
 func TestBearerNonceStoreFailureFailClosed(t *testing.T) {
 	cfg := testConfig()
 	q, err := NewQueue(":memory:", cfg.MaxQueueItems)
@@ -182,14 +182,14 @@ func TestBearerNonceStoreFailureFailClosed(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	auth := "Bearer " + testMuseBearerToken
-	body := `{"kind":"prompt","prompt":"darf-nicht-ankommen"}`
-	code, _ := bearerReq(t, ts, "POST", "/webhook/orb", auth, body, nil)
-	mustCode(t, code, 401, "bearer bei Nonce-Store-Fehler")
-	// Dauerhaft fail-closed, auch wenn das Handle wieder gut waere.
+	body := `{"kind":"prompt","prompt":"must-not-arrive"}`
+	code, _ := bearerReq(t, ts, "POST", "/webhook/muse", auth, body, nil)
+	mustCode(t, code, 401, "bearer token nonce store error")
+	// Permanently fail-closed, even if the handle were good again.
 	store.file = real
-	code, _ = bearerReq(t, ts, "POST", "/webhook/orb", auth, body, nil)
-	mustCode(t, code, 401, "bearer nach Nonce-Store-Fehler")
+	code, _ = bearerReq(t, ts, "POST", "/webhook/muse", auth, body, nil)
+	mustCode(t, code, 401, "bearer token nonce store error")
 	if n := len(q.List(DirToOpenCode, StatusPending, 10)); n != 0 {
-		t.Fatalf("%d Nachrichten trotz Nonce-Store-Fehler gequeued", n)
+		t.Fatalf("%d messages queued despite nonce store error", n)
 	}
 }

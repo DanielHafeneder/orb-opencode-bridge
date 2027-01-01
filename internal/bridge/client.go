@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-// Client ist der signierende HTTP-Client fuer die Bridge-CLI. Jede Seite
-// benutzt ihr eigenes Rollen-Secret (Muse bzw. OpenCode); der Client
-// kennt nur das Secret seiner eigenen Rolle.
+// Client is the signing HTTP client for the bridge CLI. Each side
+// uses its own role secret (Muse or OpenCode); the client
+// knows only the secret of its own role.
 type Client struct {
 	Base   string
 	Secret string
@@ -38,7 +38,7 @@ func randomNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Do signiert und sendet einen Request; Antwort als Roh-JSON + Status.
+// Do signs and sends a request; the response is raw JSON + status.
 func (c *Client) Do(ctx context.Context, method, path string, payload any) (int, json.RawMessage, error) {
 	var body []byte
 	if payload != nil {
@@ -60,7 +60,7 @@ func (c *Client) Do(ctx context.Context, method, path string, payload any) (int,
 	req.Header.Set(HeaderSignature, SignRequest(c.Secret, method, path, ts, nonce, body))
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("Bridge nicht erreichbar: %w", err)
+		return 0, nil, fmt.Errorf("bridge unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
