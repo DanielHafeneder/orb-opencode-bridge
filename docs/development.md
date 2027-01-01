@@ -1,0 +1,37 @@
+# Development
+
+## Toolchain and tests
+
+Use Go 1.24 and Node 22. Node's test runner uses `--experimental-strip-types` to load the plugin `.ts` source files directly, without a separate test build step. This flag describes the test setup, not the production plugin build or runtime.
+
+Run from the repository root:
+
+```sh
+go vet ./...
+go test ./... -count=1
+go test ./... -count=1 -race
+node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs
+make plugin-test
+make docker-test
+```
+
+`make plugin-test` runs the Node command above. `make docker-test` runs `sh ./scripts/docker-integration-test.sh`; it needs a Docker host and daemon access. The Go race test needs `CGO_ENABLED=1` and a C compiler. Docker integration tests are host-dependent and do not replace the Go or plugin unit tests.
+
+## Make targets
+
+| Target | Command |
+|---|---|
+| `build` | Build `bridge` with `go build -trimpath`. |
+| `test` | `go test ./... -count=1` |
+| `test-race` | `go test ./... -count=1 -race` |
+| `vet` | `go vet ./...` |
+| `fmt` | `go fmt ./...` |
+| `run` | Build and run `./bridge serve`. |
+| `docker-test` | Run `sh ./scripts/docker-integration-test.sh`. |
+| `plugin-test` | Run `node --experimental-strip-types --test opencode/plugins/muse/bridge.test.mjs opencode/plugins/muse/index.test.mjs`. |
+
+## Plugin modes
+
+`muse_run` accepts optional `mode`. Omitted or `"patch"` uses patch mode and preserves its existing response behavior. `"github"` selects GitHub mode; the task must be a JSON string containing string fields `repo`, `branch`, `base_commit`, and `instructions`. Unsupported modes and missing or non-string required fields are rejected before queueing.
+
+GitHub-mode work on the named repo and branch requires explicit user authorization in the task instructions. A successful structured Muse response is JSON with string fields `commit_sha`, `branch`, and `message`; the tool returns that structured result. If the response is invalid JSON or does not match that shape, the exact raw response is returned instead.
