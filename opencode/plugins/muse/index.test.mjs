@@ -10,6 +10,7 @@ process.env.MUSE_TEST_SECRET = SECRET
 
 const FakeSchema = {
   String: "string",
+  Boolean: "boolean",
   Struct: (fields) => ({ fields }),
   Literal: (...values) => ({ literal: values }),
   optional: (schema) => ({ optional: schema }),
@@ -100,7 +101,11 @@ test("setup registers muse-developer agent and both tools", async () => {
     ["muse_delegate", "muse_run"],
   )
   assert.deepEqual(calls.tools[0].input, { fields: { task: "string" } })
-  assert.deepEqual(calls.tools[1].input, { fields: { task: "string", mode: { optional: { literal: ["patch", "github"] } } } })
+  assert.deepEqual(calls.tools[1].input, { fields: { task: "string", mode: { optional: { literal: ["patch", "github"] } }, confirm_github: { optional: "boolean" } } })
+  assert.match(calls.agents[0].agent.instructions, /Patch mode is the default/)
+  assert.match(calls.agents[0].agent.instructions, /explicitly authorizes work on the named repo\/branch/)
+  assert.match(calls.tools[1].description, /confirm_github/)
+  assert.match(calls.tools[1].description, /guardrail, not proof of authorization/)
   for (const tool of calls.tools) {
     assert.equal(tool.options.codemode, false)
     assert.equal(typeof tool.execute, "function")
@@ -224,9 +229,12 @@ test("muse_run github mode formats structured result", async () => {
     const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
     const run = calls.tools.find((t) => t.name === "muse_run")
     const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" })
-    const result = await run.execute({ task, mode: "github" }, toolContext)
+    const result = await run.execute({ task, mode: "github", confirm_github: true }, toolContext)
     assert.match(result.content, /GitHub mode result/); assert.match(result.content, /commit_sha: abc123/)
-    assert.equal(result.metadata.commit_sha, "abc123"); assert.equal(bridge.requests[0].body.text, task)
+    assert.equal(result.metadata.commit_sha, "abc123"); assert.equal(bridge.requests.length, 1)
+    const queued = JSON.parse(bridge.requests[0].body.text)
+    assert.equal(queued.repo, "o/r"); assert.equal(queued.branch, "feat/x")
+    assert.equal(queued.base_commit, "base"); assert.equal(queued.instructions, "Do it")
     assert.deepEqual(calls.removed, [{ sessionID: transportID }])
   } finally { await bridge.close() }
 })
@@ -239,7 +247,7 @@ test("muse_run github mode returns raw fallback for unstructured reply", async (
     const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events }); await setupMuse(ctx, FakeSchema)
     const run = calls.tools.find((t) => t.name === "muse_run")
     const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" })
-    const result = await run.execute({ task, mode: "github" }, toolContext)
+    const result = await run.execute({ task, mode: "github", confirm_github: true }, toolContext)
     assert.match(result.content, /Muse response/); assert.match(result.content, /"error":"nope"/)
     assert.equal(result.metadata.commit_sha, undefined)
   } finally { await bridge.close() }
@@ -249,9 +257,9 @@ test("muse_run rejects invalid mode and github inputs before queueing", async ()
   const { ctx, calls } = fakeCtx(); await setupMuse(ctx, FakeSchema)
   const run = calls.tools.find((t) => t.name === "muse_run")
   await assert.rejects(run.execute({ task: "Review", mode: "auto" }, toolContext), /Invalid muse_run mode/)
-  await assert.rejects(run.execute({ task: "not json", mode: "github" }, toolContext), /JSON string/)
-  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x" }), mode: "github" }, toolContext), /base_commit/)
-  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: 1, instructions: "x" }), mode: "github" }, toolContext), /base_commit/)
+  await assert.rejects(run.execute({ task: "not json", mode: "github", confirm_github: true }, toolContext), /JSON string/)
+  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x" }), mode: "github", confirm_github: true }, toolContext), /base_commit/)
+  await assert.rejects(run.execute({ task: JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: 1, instructions: "x" }), mode: "github", confirm_github: true }, toolContext), /base_commit/)
   assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0)
 })
 
@@ -265,4 +273,16 @@ test("index.ts wires Plugin.define with setupMuse (static)", async () => {
   assert.match(src, /Plugin\.define\(\{/)
   assert.match(src, /id:\s*"muse"/)
   assert.match(src, /await setupMuse\(ctx, Schema\)/)
+})
+
+test("muse_run github mode rejects missing or false confirmation before session creation or queueing", async () => {
+  const bridge = await bridgeServer((_req, res) => { res.writeHead(202, {"Content-Type":"application/json"}); res.end('{"queued":"q-no","duplicate":false}') })
+  try {
+    const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url } }); await setupMuse(ctx, FakeSchema)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const task = JSON.stringify({ repo: "o/r", branch: "feat/x", base_commit: "base", instructions: "Do it" })
+    await assert.rejects(run.execute({ task, mode: "github" }, toolContext), /confirm_github: true/)
+    await assert.rejects(run.execute({ task, mode: "github", confirm_github: false }, toolContext), /confirm_github: true/)
+    assert.equal(calls.created.length, 0); assert.equal(calls.subscribed.length, 0); assert.equal(bridge.requests.length, 0)
+  } finally { await bridge.close() }
 })
