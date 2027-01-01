@@ -1,6 +1,6 @@
 # Muse delegation
 
-The `orb-muse` plugin provides two explicit paths:
+The `muse` plugin provides two explicit paths:
 
 - `muse_delegate` — asynchronous personal or external tasks for Muse (calendar,
   email, reminders, web research with Muse's context, messaging the user, other
