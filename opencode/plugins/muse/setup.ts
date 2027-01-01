@@ -38,10 +38,10 @@ Muse has no access to this workspace and no GitHub automation. Work in patch mod
 5. Do not commit or push unless the user explicitly asks; leave commits to the normal workflow.
 Report files changed, checks run and their results, and any remaining risks or questions.`
 
-// Registrierung getrennt von index.ts, damit sie mit gemocktem
-// OpenCode-Kontext integrationstestbar ist (index.test.mjs).
-// Schema wird injiziert (in Produktion effect/Schema).
-export async function setupOrbMuse(ctx: any, Schema: any): Promise<void> {
+// Registration kept separate from index.ts so it can be integration
+// tested with a mocked OpenCode context (index.test.mjs).
+// Schema is injected (effect/Schema in production).
+export async function setupMuse(ctx: any, Schema: any): Promise<void> {
     await ctx.agent.transform((agents) => {
       agents.update("muse-developer", (agent) => {
         agent.description =
@@ -89,20 +89,19 @@ export async function setupOrbMuse(ctx: any, Schema: any): Promise<void> {
         execute: async ({ task }, context) => {
           const bridgeURL = resolveBridgeURL(ctx.options)
           const secret = readSecret(ctx.options)
-          // Deterministische Transport-Session-ID: Ein Retry desselben
-          // Tool-Aufrufs nutzt dieselbe Session und denselben
-          // Idempotenz-Schluessel, statt eine zweite Muse-Aufgabe
-          // einzureihen.
+          // Deterministic transport session ID: a retry of the same
+          // tool call uses the same session and the same idempotency
+          // key instead of queueing a second Muse task.
           const transportID = transportSessionID(context.sessionID, context.messageID, context.id)
           const transport = await ctx.session.create({
             id: transportID,
             title: `Muse run (${context.id})`,
-            metadata: { source: "orb-muse", purpose: "muse-run" },
+            metadata: { source: "muse", purpose: "muse-run" },
           })
           let watcher: ReturnType<typeof watchMuseReply> | undefined
           try {
-            // Vor dem Queueing subscriben, damit auch eine sehr schnelle
-            // Muse-Antwort nicht am Event-Stream vorbeigeht.
+            // Subscribe before queueing so even a very fast Muse reply
+            // does not slip past the event stream.
             watcher = watchMuseReply(
               (signal) =>
                 ctx.event.subscribe({

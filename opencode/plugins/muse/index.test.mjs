@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import test from "node:test"
-import { setupOrbMuse } from "./setup.ts"
+import { setupMuse } from "./setup.ts"
 import { transportSessionID } from "./bridge.ts"
+import { syntheticEvent } from "./test-fixtures.mjs"
 
 const SECRET = "opencode-plugin-test-secret-0123456789abcdef"
-process.env.ORB_TEST_SECRET = SECRET
+process.env.MUSE_TEST_SECRET = SECRET
 
 const FakeSchema = {
   String: "string",
@@ -15,7 +16,7 @@ const FakeSchema = {
 function fakeCtx(overrides = {}) {
   const calls = { agents: [], tools: [], created: [], removed: [], subscribed: [] }
   const ctx = {
-    options: { secretEnv: "ORB_TEST_SECRET", ...(overrides.options ?? {}) },
+    options: { secretEnv: "MUSE_TEST_SECRET", ...(overrides.options ?? {}) },
     agent: {
       transform: async (fn) => {
         const agents = {
@@ -83,7 +84,7 @@ const toolContext = {
 
 test("setup registers muse-developer agent and both tools", async () => {
   const { ctx, calls } = fakeCtx()
-  await setupOrbMuse(ctx, FakeSchema)
+  await setupMuse(ctx, FakeSchema)
   assert.equal(calls.agents.length, 1)
   assert.equal(calls.agents[0].id, "muse-developer")
   assert.equal(calls.agents[0].agent.mode, "subagent")
@@ -110,9 +111,9 @@ test("muse_delegate queues into the calling session", async () => {
   })
   try {
     const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url } })
-    await setupOrbMuse(ctx, FakeSchema)
+    await setupMuse(ctx, FakeSchema)
     const delegate = calls.tools.find((t) => t.name === "muse_delegate")
-    const result = await delegate.execute({ task: "Termin morgen?" }, toolContext)
+    const result = await delegate.execute({ task: "Dentist tomorrow?" }, toolContext)
     assert.match(result.content, /queue ID q-1/)
     assert.equal(bridge.requests[0].body.session_id, "ses_user")
     assert.equal("reply_resume" in bridge.requests[0].body, false)
@@ -129,23 +130,11 @@ test("muse_run creates transport session, correlates reply and cleans up", async
   })
   const transportID = transportSessionID("ses_user", "msg_1", "call_1")
   const events = (async function* () {
-    yield {
-      type: "session.inbox.enqueued",
-      data: {
-        sessionID: transportID,
-        item: {
-          type: "synthetic",
-          payload: {
-            text: '<background-result kind="muse" queue="q-run" state="completed">\nPatch ok\n</background-result>',
-            metadata: { source: "orb-muse", queueID: "q-run" },
-          },
-        },
-      },
-    }
+    yield syntheticEvent(transportID, "q-run", "Patch ok")
   })()
   try {
     const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events })
-    await setupOrbMuse(ctx, FakeSchema)
+    await setupMuse(ctx, FakeSchema)
     const run = calls.tools.find((t) => t.name === "muse_run")
     const result = await run.execute({ task: "Review" }, toolContext)
     assert.match(result.content, /Patch ok/)
@@ -167,7 +156,7 @@ test("muse_run cleans up transport session when delegation fails", async () => {
   })
   try {
     const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url } })
-    await setupOrbMuse(ctx, FakeSchema)
+    await setupMuse(ctx, FakeSchema)
     const run = calls.tools.find((t) => t.name === "muse_run")
     await assert.rejects(run.execute({ task: "Review" }, toolContext), /HTTP 403/)
     assert.equal(calls.created.length, 1)
@@ -179,7 +168,7 @@ test("muse_run cleans up transport session when delegation fails", async () => {
 
 test("muse_run propagates session-create failure without cleanup attempt", async () => {
   const { ctx, calls } = fakeCtx({ createError: new Error("create failed") })
-  await setupOrbMuse(ctx, FakeSchema)
+  await setupMuse(ctx, FakeSchema)
   const run = calls.tools.find((t) => t.name === "muse_run")
   await assert.rejects(run.execute({ task: "Review" }, toolContext), /create failed/)
   assert.equal(calls.removed.length, 0)
@@ -193,19 +182,7 @@ test("muse_run result survives cleanup failure", async () => {
   })
   const transportID = transportSessionID("ses_user", "msg_1", "call_1")
   const events = (async function* () {
-    yield {
-      type: "session.inbox.enqueued",
-      data: {
-        sessionID: transportID,
-        item: {
-          type: "synthetic",
-          payload: {
-            text: '<background-result kind="muse" queue="q-run" state="completed">\nAntwort\n</background-result>',
-            metadata: { source: "orb-muse", queueID: "q-run" },
-          },
-        },
-      },
-    }
+    yield syntheticEvent(transportID, "q-run", "Reply")
   })()
   try {
     const { ctx, calls } = fakeCtx({
@@ -213,24 +190,24 @@ test("muse_run result survives cleanup failure", async () => {
       events,
       removeError: new Error("remove failed"),
     })
-    await setupOrbMuse(ctx, FakeSchema)
+    await setupMuse(ctx, FakeSchema)
     const run = calls.tools.find((t) => t.name === "muse_run")
     const result = await run.execute({ task: "Review" }, toolContext)
-    assert.match(result.content, /Antwort/)
+    assert.match(result.content, /Reply/)
     assert.equal(calls.removed.length, 1)
   } finally {
     await bridge.close()
   }
 })
 
-test("index.ts verdrahtet Plugin.define mit setupOrbMuse (statisch)", async () => {
-  // Einschränkung: index.ts importiert @opencode/plugin und effect, die hier
-  // nicht installiert sind; der eigentliche Plugin.define-Einstieg kann daher
-  // nicht ausgeführt werden. Geprüft wird die Verdrahtung im Quelltext,
-  // das Verhalten selbst über setupOrbMuse() mit gemocktem Kontext oben.
+test("index.ts wires Plugin.define with setupMuse (static)", async () => {
+  // Limitation: index.ts imports @opencode/plugin and effect, which are not
+  // installed here, so the actual Plugin.define entry point cannot run.
+  // The wiring is checked in the source; behaviour itself is covered
+  // above through setupMuse() with a mocked context.
   const { readFile } = await import("node:fs/promises")
   const src = await readFile(new URL("./index.ts", import.meta.url), "utf8")
   assert.match(src, /Plugin\.define\(\{/)
-  assert.match(src, /id:\s*"orb-muse"/)
-  assert.match(src, /await setupOrbMuse\(ctx, Schema\)/)
+  assert.match(src, /id:\s*"muse"/)
+  assert.match(src, /await setupMuse\(ctx, Schema\)/)
 })
