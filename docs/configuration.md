@@ -49,7 +49,7 @@ CLI commands use the role's HMAC secret: Muse-side commands (`send-opencode`, `p
 | `bridgeURL` | No | As above | Plugin option for the bridge URL. |
 | `secretFile` | No | As above | Plugin option for the secret file. |
 | `secretEnv` | No | `BRIDGE_OPENCODE_HMAC_SECRET` | Plugin option naming a secret environment variable. |
-| `museRunTimeoutMs` | No | `1800000` (30 minutes) | Plugin option bounding how long `muse_run` waits for Muse's reply, in milliseconds. Must be a positive integer; zero, negative, fractional, and non-numeric values are rejected during plugin setup. Separate from the bridge HTTP request timeout. |
+| `museRunTimeoutMs` | No | `1800000` (30 minutes) | Plugin option bounding how long `muse_run` waits for Muse's reply, in milliseconds. Must be an integer between 1 and 2147483647 inclusive (Node's setTimeout maximum); zero, negative, fractional, non-numeric, and above-maximum values are rejected during plugin setup. Separate from the bridge HTTP request timeout. |
 
 Secret lookup is ordered. `secretFile` takes precedence over `MUSE_OPENCODE_SECRET_FILE`; if either sets a path, an unreadable or empty file is an error and there is no environment fallback. Without a file path, the plugin tries the environment variable named by `secretEnv`, then `BRIDGE_OPENCODE_HMAC_SECRET`. If `secretEnv` is unset, it tries only `BRIDGE_OPENCODE_HMAC_SECRET`. The plugin must receive the same OpenCode-role secret configured for the bridge. Keep it distinct from the Muse HMAC secret and bearer token.
 

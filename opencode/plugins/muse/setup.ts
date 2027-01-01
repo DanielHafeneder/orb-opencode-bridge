@@ -42,6 +42,8 @@ Report files changed, checks run and their results, and any remaining risks or q
 const GITHUB_FIELDS = ["repo", "branch", "base_commit", "instructions"] as const
 
 export const DEFAULT_MUSE_RUN_TIMEOUT_MS = 1800000
+// Node setTimeout maximum delay; larger values can be reduced to ~1 ms.
+export const MAX_MUSE_RUN_TIMEOUT_MS = 2147483647
 
 // museRunTimeoutMs bounds only the local wait for an accepted/queued
 // muse_run task. It is separate from the bridge HTTP request timeout
@@ -49,9 +51,9 @@ export const DEFAULT_MUSE_RUN_TIMEOUT_MS = 1800000
 export function resolveMuseRunTimeoutMs(options: any): number {
   const value = options?.museRunTimeoutMs
   if (value === undefined) return DEFAULT_MUSE_RUN_TIMEOUT_MS
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > MAX_MUSE_RUN_TIMEOUT_MS) {
     throw new Error(
-      "Invalid plugin option museRunTimeoutMs: expected a positive integer number of milliseconds",
+      "Invalid plugin option museRunTimeoutMs: expected a positive integer number of milliseconds between 1 and 2147483647 inclusive",
     )
   }
   return value

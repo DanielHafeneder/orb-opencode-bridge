@@ -388,10 +388,11 @@ test("museRunTimeoutMs defaults to 1800000 and accepts positive integers", () =>
   assert.equal(resolveMuseRunTimeoutMs(undefined), 1800000)
   assert.equal(resolveMuseRunTimeoutMs({ museRunTimeoutMs: 1 }), 1)
   assert.equal(resolveMuseRunTimeoutMs({ museRunTimeoutMs: 1234 }), 1234)
+  assert.equal(resolveMuseRunTimeoutMs({ museRunTimeoutMs: 2147483647 }), 2147483647)
 })
 
 test("setup rejects invalid museRunTimeoutMs before registering", async () => {
-  for (const value of [0, -1, 1.5, "1000", Number.NaN, Number.POSITIVE_INFINITY, null, true]) {
+  for (const value of [0, -1, 2147483648, 1.5, "1000", Number.NaN, Number.POSITIVE_INFINITY, null, true]) {
     const { ctx, calls } = fakeCtx({ options: { museRunTimeoutMs: value } })
     await assert.rejects(setupMuse(ctx, FakeSchema), /museRunTimeoutMs.*positive integer/)
     assert.equal(calls.agents.length, 0)
