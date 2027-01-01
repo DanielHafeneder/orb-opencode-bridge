@@ -2,8 +2,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
 
 export const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8787"
-export const DEFAULT_SECRET_ENV = "ORB_OPENCODE_HMAC_SECRET"
-export const LEGACY_SECRET_ENV = "BRIDGE_OPENCODE_HMAC_SECRET"
+export const DEFAULT_SECRET_ENV = "BRIDGE_OPENCODE_HMAC_SECRET"
 export const MAX_TASK_BYTES = 100000
 
 const REQUEST_TIMEOUT_MS = 5000
@@ -47,7 +46,7 @@ export interface MuseSyntheticInboxEvent {
 }
 
 export interface MuseReplyWatcher {
-  /** Legt die erwartete Queue-ID fest; frueher eingetroffene Antworten werden gepuffert. */
+  /** Sets the expected queue ID; replies that arrived earlier are buffered. */
   readonly expect: (queueID: string) => void
   readonly wait: () => Promise<string>
   readonly close: () => Promise<void>
@@ -62,13 +61,12 @@ export function unwrapMuseReply(text: string, queueID: string): string {
   return text
 }
 
-// watchMuseReply startet die Event-Subscription bevor die Aufgabe an die
-// Bridge geht, damit auch eine sehr schnelle Antwort nicht verloren geht.
-// Korreliert wird ueber die eindeutige Transport-Session, die
-// orb-muse-Metadaten und die Queue-ID; die Subscription wird bei
-// Antwort/Abort geschlossen.
+// watchMuseReply starts the event subscription before the task goes to
+// the bridge, so even a very fast reply is not lost. Correlation uses
+// the unique transport session, the muse metadata and the queue ID;
+// the subscription is closed on reply or abort.
 export interface WatchOptions {
-  /** Obergrenze fuer den Teardown in close(); Standard 2000 ms. */
+  /** Upper bound for the teardown in close(); default 2000 ms. */
   readonly closeTimeoutMs?: number
 }
 
@@ -97,7 +95,7 @@ export function watchMuseReply(
     resolveReply = resolve
     rejectReply = reject
   })
-  // Eine spaetere wait()-Registrierung darf keinen unhandled rejection ausloesen.
+  // A later wait() registration must not cause an unhandled rejection.
   void reply.catch(() => {})
 
   const settle = (text: string) => {
@@ -112,7 +110,7 @@ export function watchMuseReply(
   }
   const abort = () => {
     controller.abort()
-    fail(new Error("Muse-Antwort abgebrochen"))
+    fail(new Error("Muse reply aborted"))
   }
   const onAbort = () => abort()
   if (signal?.aborted) abort()
@@ -136,7 +134,7 @@ export function watchMuseReply(
           if (item?.type !== "synthetic") continue
           const payload = item.payload
           const metadata = payload?.metadata
-          if (!metadata || metadata.source !== "orb-muse") continue
+          if (!metadata || metadata.source !== "muse") continue
           const queueID = typeof metadata.queueID === "string" ? metadata.queueID : ""
           const text = payload?.text
           if (!queueID || typeof text !== "string" || !text) continue
@@ -144,17 +142,17 @@ export function watchMuseReply(
             if (queueID === expectedQueueID) settle(unwrapMuseReply(text, queueID))
             continue
           }
-          // Antwort kann eintreffen, bevor delegateToMuse die Queue-ID
-          // zurueckgeliefert hat. Dann bis expect() puffern.
+          // A reply can arrive before delegateToMuse has returned the
+          // queue ID. Buffer it until expect() in that case.
           if (!buffered.has(queueID)) buffered.set(queueID, unwrapMuseReply(text, queueID))
         }
         if (!settled) {
           const error = new Error(
             controller.signal.aborted
-              ? "Muse-Antwort abgebrochen"
-              : "Muse-Antwort-Stream beendet, ohne Antwort zu liefern",
+              ? "Muse reply aborted"
+              : "Muse reply stream ended without delivering a reply",
           )
-          // Eine gepufferte Antwort kann noch zur erwarteten Queue-ID passen.
+          // A buffered reply may still match the expected queue ID.
           if (expectedQueueID === undefined && buffered.size > 0) streamError = error
           else fail(error)
         }
@@ -170,7 +168,7 @@ export function watchMuseReply(
     expect: (queueID: string) => {
       if (settled || expectedQueueID !== undefined) return
       if (!queueID) {
-        fail(new Error("Muse-Queue-ID fehlt"))
+        fail(new Error("Muse queue ID missing"))
         return
       }
       expectedQueueID = queueID
@@ -181,20 +179,18 @@ export function watchMuseReply(
     },
     wait: () => {
       if (signal?.aborted && !settled) abort()
-      if (!settled && expectedQueueID === undefined) fail(new Error("Muse-Queue-ID wurde nicht gesetzt"))
+      if (!settled && expectedQueueID === undefined) fail(new Error("Muse queue ID was not set"))
       return reply
     },
-    // Begrenzter Teardown: Abort ausloesen, dem Stream per
-    // iterator.return() die Chance zum Aufraeumen geben, aber nie
-    // laenger als closeTimeoutMs warten. Ein Stream, der das
-    // Abort-Signal ignoriert oder dessen next()/return() nie
-    // zurueckkehrt, darf close() (und damit den Tool-Call und das
-    // Session-Cleanup in index.ts) nicht blockieren. Der
-    // Hintergrund-Task ist dann abort-signalisiert und seine
-    // Promise mit einem Catch versehen, sodass weder ein
-    // unhandled rejection noch ein unkontrollierter Task bleibt.
-    // Cleanup-Fehler werden bewusst nicht geworfen, damit sie ein
-    // bereits vorliegendes Ergebnis nicht maskieren.
+    // Bounded teardown: trigger abort, give the stream a chance to
+    // clean up via iterator.return(), but never wait longer than
+    // closeTimeoutMs. A stream that ignores the abort signal or whose
+    // next()/return() never returns must not block close() (and with
+    // it the tool call and the session cleanup in index.ts). The
+    // background task is then abort-signalled and its promise has a
+    // catch attached, so neither an unhandled rejection nor an
+    // uncontrolled task remains. Cleanup errors are deliberately not
+    // thrown, so they cannot mask an existing result.
     close: async () => {
       controller.abort()
       signal?.removeEventListener("abort", onAbort)
@@ -225,60 +221,58 @@ function stringOption(value: unknown): string {
 }
 
 export function resolveBridgeURL(options: PluginOptions, env: Env = process.env): string {
-  const raw = stringOption(options.bridgeURL) || stringOption(env.ORB_BRIDGE_URL) || DEFAULT_BRIDGE_URL
+  const raw = stringOption(options.bridgeURL) || stringOption(env.MUSE_BRIDGE_URL) || DEFAULT_BRIDGE_URL
   let url: URL
   try {
     url = new URL(raw)
   } catch {
-    throw new Error("Orb-Bridge-URL ist ungueltig (bridgeURL / ORB_BRIDGE_URL)")
+    throw new Error("Muse bridge URL is invalid (bridgeURL / MUSE_BRIDGE_URL)")
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("Orb-Bridge-URL muss http:// oder https:// nutzen")
+    throw new Error("Muse bridge URL must use http:// or https://")
   }
   if (url.username || url.password) {
-    throw new Error("Orb-Bridge-URL darf keine Zugangsdaten enthalten")
+    throw new Error("Muse bridge URL must not contain credentials")
   }
   if (url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("Orb-Bridge-URL darf keinen Pfad, Query oder Hash enthalten")
+    throw new Error("Muse bridge URL must not contain a path, query, or hash")
   }
   return url.origin
 }
 
 export function readSecret(options: PluginOptions, env: Env = process.env): string {
-  const secretFile = stringOption(options.secretFile) || stringOption(env.ORB_OPENCODE_SECRET_FILE)
+  const secretFile = stringOption(options.secretFile) || stringOption(env.MUSE_OPENCODE_SECRET_FILE)
   if (secretFile) {
     try {
       const value = readFileSync(secretFile, "utf8").trim()
       if (value) return value
-      throw new Error("leer")
+      throw new Error("empty")
     } catch {
-      throw new Error("Orb-Bridge-Secret konnte nicht aus secretFile / ORB_OPENCODE_SECRET_FILE gelesen werden")
+      throw new Error("Muse bridge secret could not be read from secretFile / MUSE_OPENCODE_SECRET_FILE")
     }
   }
   const configuredEnv = stringOption(options.secretEnv)
-  const candidates = configuredEnv
-    ? [configuredEnv, DEFAULT_SECRET_ENV, LEGACY_SECRET_ENV]
-    : [DEFAULT_SECRET_ENV, LEGACY_SECRET_ENV]
+  const candidates = configuredEnv ? [configuredEnv, DEFAULT_SECRET_ENV] : [DEFAULT_SECRET_ENV]
   for (const name of candidates) {
     const value = stringOption(env[name])
     if (value) return value
   }
   const name = configuredEnv || DEFAULT_SECRET_ENV
   throw new Error(
-    `Orb-Bridge-Secret fehlt (secretFile / ORB_OPENCODE_SECRET_FILE oder Umgebungsvariable ${name})`,
+    `Muse bridge secret is missing (secretFile / MUSE_OPENCODE_SECRET_FILE or environment variable ${name})`,
   )
 }
 
 export function idempotencyKey(sessionID: string, messageID: string, callID: string): string {
   const digest = createHash("sha256")
-    .update(`orb-muse\n${sessionID}\n${messageID}\n${callID}`)
+    .update(`muse\n${sessionID}\n${messageID}\n${callID}`)
     .digest("hex")
   return `muse:${digest}`
 }
 
 export function transportSessionID(sessionID: string, messageID: string, callID: string): string {
   const digest = createHash("sha256")
-    .update(`orb-muse-transport\n${sessionID}\n${messageID}\n${callID}`)
+    .update(`muse-transport\n${sessionID}\n${messageID}\n${callID}`)
     .digest("hex")
     .slice(0, 32)
   return `ses_muse_${digest}`
@@ -309,16 +303,16 @@ async function errorDetail(response: Response): Promise<string> {
 }
 
 function abortError(): Error {
-  return new Error("Orb-Bridge-Anfrage abgebrochen oder Timeout")
+  return new Error("Muse bridge request aborted or timed out")
 }
 
 export async function delegateToMuse(input: DelegateInput): Promise<DelegateResult> {
   const task = input.task
   if (typeof task !== "string" || !task.trim()) {
-    throw new Error("muse_delegate: task darf nicht leer sein")
+    throw new Error("muse_delegate: task must not be empty")
   }
   if (new TextEncoder().encode(task).byteLength > MAX_TASK_BYTES) {
-    throw new Error(`muse_delegate: task ist zu lang (max ${MAX_TASK_BYTES} Bytes)`)
+    throw new Error(`muse_delegate: task is too long (max ${MAX_TASK_BYTES} bytes)`)
   }
 
   const target = `${input.bridgeURL}/webhook/opencode`
@@ -361,15 +355,15 @@ export async function delegateToMuse(input: DelegateInput): Promise<DelegateResu
         try {
           parsed = (await response.json()) as { queued?: unknown; duplicate?: unknown }
         } catch {
-          throw new Error("Orb-Bridge antwortete mit ungueltigem JSON")
+          throw new Error("Muse bridge responded with invalid JSON")
         }
         if (typeof parsed.queued !== "string" || !parsed.queued) {
-          throw new Error("Orb-Bridge-Antwort enthaelt keine Queue-ID")
+          throw new Error("Muse bridge response contains no queue ID")
         }
         return { queued: parsed.queued, duplicate: parsed.duplicate === true }
       }
       const detail = await errorDetail(response)
-      const error = new Error(`Orb-Bridge lehnte Delegation ab (HTTP ${response.status})${detail}`)
+      const error = new Error(`Muse bridge rejected the delegation (HTTP ${response.status})${detail}`)
       if (response.status < 500 && response.status !== 408 && response.status !== 429) {
         retryable = false
         throw error
@@ -400,11 +394,11 @@ export async function delegateToMuse(input: DelegateInput): Promise<DelegateResu
 
   const reason =
     lastError instanceof Error
-      ? lastError.message.startsWith("Orb-Bridge lehnte Delegation ab")
+      ? lastError.message.startsWith("Muse bridge rejected the delegation")
         ? lastError.message
         : lastError.name === "AbortError"
           ? "Timeout"
           : lastError.message
-      : "Netzwerkfehler"
-  throw new Error(`Orb-Bridge nicht erreichbar (${input.bridgeURL}): ${reason}`)
+      : "network error"
+  throw new Error(`Muse bridge unreachable (${input.bridgeURL}): ${reason}`)
 }

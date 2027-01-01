@@ -2,11 +2,11 @@ services:
   bridge:
     build: .
     env_file: .env
-    # Host-Netzwerk, damit die Bridge OpenCode auf 127.0.0.1:4096 erreicht
-    # und selbst nur auf 127.0.0.1:8787 lauscht (BRIDGE_HOST, erzwungen
-    # Loopback). Kein Port-Publishing, kein LAN-/Tailnet-Direktzugriff:
-    # von aussen geht es ausschliesslich ueber Tailscale Serve
-    # (extern HTTPS 443 -> 127.0.0.1:8787), niemals Funnel/oeffentlich.
+    # Host networking, so the bridge reaches OpenCode at 127.0.0.1:4096
+    # and itself listens only on 127.0.0.1:8787 (BRIDGE_HOST, enforced
+    # loopback). No port publishing, no direct LAN/tailnet access:
+    # from outside it is reachable exclusively via Tailscale Serve
+    # (external HTTPS 443 -> 127.0.0.1:8787), never Funnel/public.
     network_mode: host
     volumes: ["bridge-data:/data"]
     restart: unless-stopped

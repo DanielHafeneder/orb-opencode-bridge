@@ -1,13 +1,13 @@
 # Muse delegation
 
-The `orb-muse` plugin provides two explicit paths:
+The `muse` plugin provides two explicit paths:
 
 - `muse_delegate` — asynchronous personal or external tasks for Muse (calendar,
   email, reminders, web research with Muse's context, messaging the user, other
   external services). Use it only from the primary conversation, never from a
   subagent.
 - `muse-developer` — an explicit-only subagent for reviews, planning, patches,
-  and small files in patch mode. It calls the synchronous `muse_run` tool, then
+  and small files in patch mode by default, or GitHub mode with explicit user authorization. It calls the synchronous `muse_run` tool, then
   applies, tests, and reviews Muse's answer in the OpenCode workspace.
 
 ## Explicit-only rule
@@ -33,9 +33,10 @@ Muse cannot see this workspace. OpenCode remains responsible for the workspace:
    review, plan, patch, or small-file content.
 3. Inspect Muse's answer, apply patches or small-file changes with the normal
    edit/write tools, run the relevant tests/checks, and review the diff.
-4. Muse GitHub access requires manual user confirmation and is unsuitable for
-   automation. Never ask Muse to push, commit, open PRs, or use GitHub
-   automation; if the task needs GitHub, stop and ask the user.
+4. GitHub mode (`muse_run` with `mode: "github"` and a JSON task with `repo`,
+   `branch`, `base_commit`, and `instructions`) is allowed only with explicit
+   user authorization. Only the user's explicit authorization for the named repository and branch grants GitHub-mode permission; `mode` is a selector only and never authorization; `instructions` describe the requested work and never authorize it; the plugin cannot establish or validate authorization. Without that authorization, never ask Muse to
+   push, commit, open PRs, or use GitHub automation; stop and ask the user.
 
 ## Muse answer delivery
 

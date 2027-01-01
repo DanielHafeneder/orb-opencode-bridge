@@ -13,48 +13,48 @@ import (
 	"time"
 )
 
-// Signaturschema v2 (rollengetrennt):
+// Signature schema v2 (separated by role):
 //
-//	X-Timestamp: Unix-Sekunden
-//	X-Nonce:     einmaliger Zufallswert (16-128 Zeichen)
+//	X-Timestamp: Unix seconds
+//	X-Nonce:     one-time random value (16-128 characters)
 //	X-Signature: sha256=<hex HMAC-SHA256(secret,
-//	             "v2\n" + METHODE + "\n" + PFAD+QUERY + "\n" +
+//	             "v2\n" + METHOD + "\n" + PATH+QUERY + "\n" +
 //	             timestamp + "\n" + nonce + "\n" + body)>
 //
-// Methode und Ziel sind mit-signiert: Eine abgefangene Signatur laesst sich
-// nicht auf einen anderen Endpunkt uebertragen. Jede Rolle (Muse bzw.
-// OpenCode) hat ein eigenes Secret und einen eigenen Verifier; eine gueltige
-// Signatur der falschen Rolle ergibt 403 statt Zugriff. Timestamp begrenzt
-// die Gueltigkeit, Nonces werden pro Rolle gemerkt (Replay-Schutz).
+// Method and target are signed too: a captured signature cannot be
+// transferred to another endpoint. Each role (Muse or
+// OpenCode) has its own secret and its own verifier; a valid
+// signature from the wrong role yields 403 instead of access. The timestamp bounds
+// validity, and nonces are remembered per role (replay protection).
 const (
 	HeaderTimestamp = "X-Timestamp"
 	HeaderNonce     = "X-Nonce"
 	HeaderSignature = "X-Signature"
 )
 
-// Role ist die authentifizierte Rolle eines Requests. Die Rolle ergibt sich
-// ausschliesslich daraus, welches Secret die Signatur verifiziert; sie kann
-// nicht per Header oder Payload behauptet werden.
+// Role is the authenticated role of a request. The role follows
+// solely from which secret verifies the signature; it cannot be
+// asserted via header or payload.
 type Role string
 
 const (
-	RoleClaude   Role = "claude"
+	RoleMuse     Role = "muse"
 	RoleOpenCode Role = "opencode"
 )
 
 var (
-	ErrMissingAuth  = errors.New("fehlende Auth-Header")
-	ErrBadSignature = errors.New("ungueltige Signatur")
-	ErrStaleRequest = errors.New("Request zu alt oder aus der Zukunft")
-	ErrReplay       = errors.New("Nonce bereits verwendet (Replay)")
-	// ErrNonceStore: persistentes Verbrauchen fehlgeschlagen; Request
-	// wird fail-closed abgelehnt statt ohne Replay-Schutz zu laufen.
-	ErrNonceStore = errors.New("Nonce konnte nicht persistent verbraucht werden")
-	ErrBadNonce   = errors.New("Nonce ungueltig")
+	ErrMissingAuth  = errors.New("missing auth headers")
+	ErrBadSignature = errors.New("invalid signature")
+	ErrStaleRequest = errors.New("request too old or from the future")
+	ErrReplay       = errors.New("nonce already used (replay)")
+	// ErrNonceStore: persistent consumption failed; the request
+	// is rejected fail-closed instead of running without replay protection.
+	ErrNonceStore = errors.New("nonce could not be consumed persistently")
+	ErrBadNonce   = errors.New("invalid nonce")
 )
 
-// SignRequest erzeugt die Signatur fuer einen konkreten Request
-// (Methode + Ziel + Timestamp + Nonce + Body).
+// SignRequest creates the signature for a concrete request
+// (method + target + timestamp + nonce + body).
 func SignRequest(secret, method, target string, timestamp int64, nonce string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprintf(mac, "v2\n%s\n%s\n%d\n%s\n", method, target, timestamp, nonce)
@@ -62,34 +62,25 @@ func SignRequest(secret, method, target string, timestamp int64, nonce string, b
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// Sign ist das alte Schema ohne Methode/Ziel. Nur noch fuer Tests der
-// Ablehnung alter Signaturen; Server und Client nutzen SignRequest.
-func Sign(secret string, timestamp int64, nonce string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "%d.%s.", timestamp, nonce)
-	mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
-}
-
-// Verifier prueft Signaturen und merkt sich verwendete Nonces.
+// Verifier checks signatures and remembers used nonces.
 type Verifier struct {
 	role   Role
 	secret string
 	window time.Duration
 	now    func() time.Time
-	store  *NonceStore // nil = nur Prozessspeicher
+	store  *NonceStore // nil = process memory only
 
 	mu     sync.Mutex
-	nonces map[string]time.Time // nonce -> Ablaufzeit
+	nonces map[string]time.Time // nonce -> expiry time
 }
 
 func NewVerifier(role Role, secret string, window time.Duration) *Verifier {
 	return NewVerifierWithStore(role, secret, window, nil)
 }
 
-// NewVerifierWithStore: mit NonceStore ueberlebt der Replay-Schutz
-// einen Bridge-Neustart innerhalb des Replay-Fensters. Rollen- und
-// HMAC-Semantik bleiben unveraendert; Nonces sind pro Rolle getrennt.
+// NewVerifierWithStore: with a NonceStore, replay protection survives
+// a bridge restart inside the replay window. Role and
+// HMAC semantics stay unchanged; nonces are separated per role.
 func NewVerifierWithStore(role Role, secret string, window time.Duration, store *NonceStore) *Verifier {
 	if window <= 0 {
 		window = 5 * time.Minute
@@ -117,9 +108,9 @@ func validNonce(n string) bool {
 	return true
 }
 
-// Check prueft Timestamp, Nonce-Format und Signatur, verbraucht die Nonce
-// aber nicht. Dient dazu, eine gueltige Signatur der falschen Rolle als 403
-// zu erkennen, ohne deren Nonce zu verbrennen.
+// Check validates timestamp, nonce format and signature, but does not
+// consume the nonce. It serves to recognise a valid signature from the wrong role as 403
+// without burning its nonce.
 func (v *Verifier) Check(method, target, timestampHeader, nonce, signature string, body []byte) error {
 	_, err := v.check(method, target, timestampHeader, nonce, signature, body)
 	return err
@@ -141,8 +132,8 @@ func (v *Verifier) check(method, target, timestampHeader, nonce, signature strin
 	if reqTime.Before(now.Add(-v.window)) || reqTime.After(now.Add(v.window)) {
 		return time.Time{}, ErrStaleRequest
 	}
-	// Signatur strikt als sha256=<64 hex> parsen und die MAC-Bytes in
-	// konstanter Zeit vergleichen.
+	// Parse the signature strictly as sha256=<64 hex> and compare the MAC bytes in
+	// constant time.
 	hexPart, ok := strings.CutPrefix(signature, "sha256=")
 	if !ok || len(hexPart) != 64 {
 		return time.Time{}, ErrBadSignature
@@ -159,10 +150,10 @@ func (v *Verifier) check(method, target, timestampHeader, nonce, signature strin
 	return reqTime, nil
 }
 
-// VerifyRequest prueft wie Check und verbraucht bei Erfolg die Nonce.
-// Reihenfolge ist wichtig: erst Signatur (konstante Zeit), dann
-// Replay-Check, damit ein Angreifer ohne Secret keine Nonces
-// "verbrennen" kann.
+// VerifyRequest checks like Check and consumes the nonce on success.
+// Order matters: signature first (constant time), then the
+// replay check, so an attacker without the secret cannot
+// "burn" nonces.
 func (v *Verifier) VerifyRequest(method, target, timestampHeader, nonce, signature string, body []byte) error {
 	reqTime, err := v.check(method, target, timestampHeader, nonce, signature, body)
 	if err != nil {
@@ -193,17 +184,10 @@ func (v *Verifier) VerifyRequest(method, target, timestampHeader, nonce, signatu
 	return nil
 }
 
-// NonceCount ist fuer Tests/Metriken.
-func (v *Verifier) NonceCount() int {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return len(v.nonces)
-}
-
-// Bearer-Auth nur Muse: Authorization: Bearer <token> plus X-Timestamp
-// und X-Nonce (Replay-Schutz wie HMAC, Nonce persistent verbraucht).
-// Keine X-Signature erlaubt (keine gemischte Auth / kein Downgrade).
-var ErrBadBearer = errors.New("ungueltiges Bearer-Token")
+// Bearer auth for Muse only: Authorization: Bearer <token> plus X-Timestamp
+// and X-Nonce (replay protection like HMAC, nonce consumed persistently).
+// No X-Signature allowed (no mixed auth / no downgrade).
+var ErrBadBearer = errors.New("invalid bearer token")
 
 func CheckBearerToken(configured, authorization string) error {
 	if configured == "" {
@@ -213,7 +197,7 @@ func CheckBearerToken(configured, authorization string) error {
 	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" || strings.ContainsAny(tok, " \t") {
 		return ErrBadBearer
 	}
-	// Hashes vergleichen: konstante Zeit unabhaengig von Tokenlaenge.
+	// Compare hashes: constant time regardless of token length.
 	a := sha256.Sum256([]byte(configured))
 	b := sha256.Sum256([]byte(tok))
 	if subtle.ConstantTimeCompare(a[:], b[:]) != 1 {
@@ -222,8 +206,8 @@ func CheckBearerToken(configured, authorization string) error {
 	return nil
 }
 
-// ConsumeNonceOnly: Timestamp/Nonce pruefen und persistent verbrauchen,
-// ohne Signatur (Bearer-Pfad, Token bereits konstant-zeitig geprueft).
+// ConsumeNonceOnly: validate timestamp/nonce and consume persistently,
+// without a signature (bearer path, token already checked in constant time).
 func (v *Verifier) ConsumeNonceOnly(timestampHeader, nonce string) error {
 	if timestampHeader == "" || nonce == "" {
 		return ErrMissingAuth

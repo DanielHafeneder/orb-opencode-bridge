@@ -1,10 +1,10 @@
 import { Plugin } from "@opencode/plugin"
 import { Schema } from "effect"
-import { setupOrbMuse } from "./setup.ts"
+import { setupMuse } from "./setup.ts"
 
 export default Plugin.define({
-  id: "orb-muse",
+  id: "muse",
   async setup(ctx) {
-    await setupOrbMuse(ctx, Schema)
+    await setupMuse(ctx, Schema)
   },
 })

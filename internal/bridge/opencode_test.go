@@ -20,16 +20,16 @@ var testCreatedAt = time.Date(2026, 12, 30, 15, 13, 30, 0, time.UTC)
 func sessionIDMillis(t *testing.T, id string) int64 {
 	t.Helper()
 	if len(id) != 30 || !strings.HasPrefix(id, "ses_") {
-		t.Fatalf("Session-ID-Format falsch: %s", id)
+		t.Fatalf("session ID format wrong: %s", id)
 	}
 	prefix, err := strconv.ParseUint(id[4:16], 16, 64)
 	if err != nil {
-		t.Fatalf("Session-ID-Prefix kein Hex (%s): %v", id, err)
+		t.Fatalf("session ID prefix not hex (%s): %v", id, err)
 	}
 	return int64((^prefix & 0xffffffffffff) >> 12)
 }
 
-// v2Mock: Session + Prompt-Annahme + Nachrichtenliste mit fertigem Turn.
+// v2Mock: session + prompt acceptance + message list with a finished turn.
 func v2Mock(t *testing.T, sessionID, answer string) (*httptest.Server, *string, *string, *string) {
 	t.Helper()
 	var authHeader, sessionBody, promptBody, promptPath string
@@ -72,42 +72,42 @@ func v2Mock(t *testing.T, sessionID, answer string) (*httptest.Server, *string, 
 
 func TestOpenCodeV2PromptCreatesSessionAndAuth(t *testing.T) {
 	ts, auth, sessionBody, promptBody := v2Mock(t, "sess-9", "MUSE_BEARER_AUTH_OK")
-	c := NewOpenCodeClient(ts.URL, "opencode", "geheim")
+	c := NewOpenCodeClient(ts.URL, "opencode", "secret")
 	c.PollInterval = time.Millisecond
-	res, err := c.Prompt(context.Background(), "Hallo", "", "queue-123", testCreatedAt)
+	res, err := c.Prompt(context.Background(), "hello", "", "queue-123", testCreatedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.SessionID != sessionIDForQueue("queue-123", testCreatedAt) || res.Text != "MUSE_BEARER_AUTH_OK" {
-		t.Fatalf("Session/Text falsch: %+v", res)
+		t.Fatalf("session/text wrong: %+v", res)
 	}
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:geheim"))
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:secret"))
 	if *auth != want {
-		t.Fatalf("Basic-Auth falsch: %q", *auth)
+		t.Fatalf("basic auth wrong: %q", *auth)
 	}
 	if !strings.Contains(*sessionBody, `"/srv/opencode/workspace"`) || !strings.Contains(*sessionBody, `"location"`) {
-		t.Fatalf("Session-Body ohne Workspace-Location: %s", *sessionBody)
+		t.Fatalf("session body without workspace location: %s", *sessionBody)
 	}
 	var sbody map[string]any
 	if json.Unmarshal([]byte(*sessionBody), &sbody) != nil || sbody["id"] != sessionIDForQueue("queue-123", testCreatedAt) {
-		t.Fatalf("Session-ID nicht deterministisch aus Queue-ID: %s", *sessionBody)
+		t.Fatalf("session ID not deterministic from queue ID: %s", *sessionBody)
 	}
 	if sbody["agent"] != "build" {
-		t.Fatalf("Agent muss beim Session-Create gesetzt werden: %s", *sessionBody)
+		t.Fatalf("agent must be set at session create: %s", *sessionBody)
 	}
 	model, ok := sbody["model"].(map[string]any)
 	if !ok || model["providerID"] != "opencode" || model["id"] != "muse-ember-1.1-free" {
-		t.Fatalf("Modell muss beim Session-Create mit API-konformen Feldern gesetzt werden: %s", *sessionBody)
+		t.Fatalf("model must be set at session create with API-conforming fields: %s", *sessionBody)
 	}
 	var pb map[string]any
-	if json.Unmarshal([]byte(*promptBody), &pb) != nil || pb["text"] != "Hallo" {
-		t.Fatalf("Prompt-Body falsch: %s", *promptBody)
+	if json.Unmarshal([]byte(*promptBody), &pb) != nil || pb["text"] != "hello" {
+		t.Fatalf("prompt body wrong: %s", *promptBody)
 	}
 	if _, exists := pb["metadata"]; exists {
-		t.Fatalf("Prompt darf Agent/Modell nicht als metadata uebergeben: %s", *promptBody)
+		t.Fatalf("prompt must not pass agent/model as metadata: %s", *promptBody)
 	}
 	if pb["id"] != promptMessageID("queue-123") {
-		t.Fatalf("Idempotenz-ID nicht deterministisch aus Queue-ID: %v", pb["id"])
+		t.Fatalf("idempotency ID not deterministic from queue ID: %v", pb["id"])
 	}
 }
 
@@ -117,11 +117,11 @@ func TestOpenCodeV2PromptExistingSession(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
 		sessionCreated.Store(true)
-		w.Write([]byte(`{"data":{"id":"neu"}}`))
+		w.Write([]byte(`{"data":{"id":"new"}}`))
 	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
-		if r.PathValue("id") != "bestehend" {
-			t.Errorf("falsche Session: %s", r.PathValue("id"))
+		if r.PathValue("id") != "existing" {
+			t.Errorf("wrong session: %s", r.PathValue("id"))
 		}
 		raw, _ := io.ReadAll(r.Body)
 		var b struct {
@@ -137,19 +137,19 @@ func TestOpenCodeV2PromptExistingSession(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
-	res, err := c.Prompt(context.Background(), "weiter", "bestehend", "q1", testCreatedAt)
+	res, err := c.Prompt(context.Background(), "continue", "existing", "q1", testCreatedAt)
 	if err != nil || res.Text != "ok" {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	if sessionCreated.Load() {
-		t.Fatal("unnötig neue Session angelegt")
+		t.Fatal("unnecessarily created a new session")
 	}
 }
 
-// Annahme ist nicht die Antwort: ohne idle-Marker wird weiter
-// gepollt, erst der fertige Turn wird zurückgegeben.
+// Acceptance is not the reply: without an idle marker it keeps
+// polling, and only the finished turn is returned.
 func TestOpenCodeV2WaitsForIdleNotAcceptance(t *testing.T) {
 	var polls atomic.Int32
 	var lastMsgID atomic.Value
@@ -166,23 +166,23 @@ func TestOpenCodeV2WaitsForIdleNotAcceptance(t *testing.T) {
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastMsgID.Load().(string)
 		if polls.Add(1) < 3 {
-			// Agent läuft noch: nur User-Nachricht, kein idle.
+			// The agent is still running: only the user message, no idle.
 			w.Write([]byte(`{"data":[{"id":"` + id + `","type":"user"}]}`))
 			return
 		}
-		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"reasoning","text":"denk"},{"type":"text","text":"fertig"}]},{"id":"` + id + `","type":"user"}]}`))
+		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"reasoning","text":"thinking"},{"type":"text","text":"done"}]},{"id":"` + id + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	res, err := c.Prompt(context.Background(), "hi", "sess-1", "q2", testCreatedAt)
-	if err != nil || res.Text != "fertig" || polls.Load() < 3 {
+	if err != nil || res.Text != "done" || polls.Load() < 3 {
 		t.Fatalf("res=%+v err=%v polls=%d", res, err, polls.Load())
 	}
 }
 
-// Kein idle bis Timeout: DeliveryUnknown, Prompt genau einmal gesendet.
+// No idle until timeout: DeliveryUnknown, prompt sent exactly once.
 func TestOpenCodeV2PollTimeoutUnknownNoResend(t *testing.T) {
 	var promptCalls atomic.Int32
 	mux := http.NewServeMux()
@@ -200,7 +200,7 @@ func TestOpenCodeV2PollTimeoutUnknownNoResend(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	c.PollTimeout = 20 * time.Millisecond
 	_, err := c.Prompt(context.Background(), "hi", "sess-1", "q3", testCreatedAt)
@@ -209,15 +209,15 @@ func TestOpenCodeV2PollTimeoutUnknownNoResend(t *testing.T) {
 	}
 }
 
-// Ungültige Annahme-Antwort (kein data-Envelope): unbekannt, kein Retry.
+// Invalid acceptance response (no data envelope): unknown, no retry.
 func TestOpenCodeV2InvalidAcceptanceUnknown(t *testing.T) {
 	var calls atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		w.Write([]byte(`{"kein":"envelope"}`))
+		w.Write([]byte(`{"missing":"envelope"}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	_, err := c.Prompt(context.Background(), "hi", "sess-1", "q4", testCreatedAt)
 	if !IsDeliveryUnknown(err) || calls.Load() != 1 {
@@ -230,42 +230,42 @@ func TestOpenCodeRetriesOn5xxNotOn4xx(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) < 3 {
 			w.WriteHeader(http.StatusBadGateway)
-			w.Write([]byte("bootet noch"))
+			w.Write([]byte("still booting"))
 			return
 		}
 		w.Write([]byte(`{"healthy":true}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.BackoffBase = time.Millisecond
 	if _, err := c.Health(context.Background()); err != nil {
-		t.Fatalf("Health nach Retries: %v", err)
+		t.Fatalf("health after retries: %v", err)
 	}
 	if calls.Load() != 3 {
-		t.Fatalf("erwartet 3 Versuche, bekam %d", calls.Load())
+		t.Fatalf("expected 3 attempts, got %d", calls.Load())
 	}
 
 	var calls4xx atomic.Int32
 	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls4xx.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte("falsches Passwort"))
+		w.Write([]byte("wrong password"))
 	}))
 	defer ts2.Close()
-	c2 := NewOpenCodeClient(ts2.URL, "opencode", "falsch")
+	c2 := NewOpenCodeClient(ts2.URL, "opencode", "wrong")
 	c2.BackoffBase = time.Millisecond
 	_, err := c2.Health(context.Background())
 	var he *HTTPError
 	if !errors.As(err, &he) || he.Status != 401 {
-		t.Fatalf("erwartet HTTPError 401, bekam %v", err)
+		t.Fatalf("expected HTTPError 401, got %v", err)
 	}
 	if calls4xx.Load() != 1 {
-		t.Fatalf("4xx darf nicht wiederholt werden, Versuche: %d", calls4xx.Load())
+		t.Fatalf("4xx must not be repeated, attempts: %d", calls4xx.Load())
 	}
 }
 
-// Client spricht niemals ohne Basic Auth: ohne Passwort geht gar
-// kein Request raus.
+// The client never talks without basic auth: without a password,
+// no request goes out at all.
 func TestOpenCodeClientRefusesWithoutPassword(t *testing.T) {
 	var calls atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -277,57 +277,57 @@ func TestOpenCodeClientRefusesWithoutPassword(t *testing.T) {
 		c := NewOpenCodeClient(ts.URL, "opencode", pass)
 		c.MaxRetries = 0
 		if _, err := c.Health(context.Background()); err == nil {
-			t.Fatalf("Health ohne Passwort (%q) akzeptiert", pass)
+			t.Fatalf("health without password (%q) accepted", pass)
 		}
 	}
 	if calls.Load() != 0 {
-		t.Fatalf("Request ohne Passwort gesendet: %d Aufrufe", calls.Load())
+		t.Fatalf("request sent without password: %d calls", calls.Load())
 	}
 }
 
 func TestOpenCodeEmptyPromptRejected(t *testing.T) {
-	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-passwort")
+	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-password")
 	if _, err := c.Prompt(context.Background(), "   ", "", "test-queue-id", testCreatedAt); err == nil {
-		t.Fatal("leerer Prompt akzeptiert")
+		t.Fatal("empty prompt accepted")
 	}
 }
 
 func TestOpenCodeSessionWithoutID(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":{"keine":"id"}}`))
+		w.Write([]byte(`{"data":{"missing":"id"}}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.MaxRetries = 0
 	_, err := c.Prompt(context.Background(), "hi", "", "test-queue-id", testCreatedAt)
 	if !IsDeliveryUnknown(err) {
-		t.Fatalf("Session ohne ID muss unknown sein, bekam %v", err)
+		t.Fatalf("session without ID must be unknown, got %v", err)
 	}
 }
 
-// Session-Antwort ohne ID: Fehlermeldung darf den rohen Response-Body
-// nicht enthalten (Marker darf nirgends auftauchen).
+// Session response without an ID: the error message must not contain the raw response body
+// (the marker must not appear anywhere).
 func TestOpenCodeSessionWithoutIDDoesNotLeakBody(t *testing.T) {
-	const marker = "GEHEIMER-RESPONSE-MARKER-12345"
+	const marker = "SECRET-RESPONSE-MARKER-12345"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":{"fehler":"` + marker + `"}}`))
+		w.Write([]byte(`{"data":{"error":"` + marker + `"}}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.MaxRetries = 0
 	_, err := c.Prompt(context.Background(), "hi", "", "test-queue-id", testCreatedAt)
 	if err == nil {
-		t.Fatal("Session ohne ID akzeptiert")
+		t.Fatal("session without ID accepted")
 	}
 	if strings.Contains(err.Error(), marker) {
-		t.Fatalf("Response-Body in Fehlermeldung: %v", err)
+		t.Fatalf("response body in error message: %v", err)
 	}
 }
 
-// Von OpenCode gelieferte Session-ID wird mit sessionPattern
-// validiert, bevor sie in URL/Queue/Rueckgabe verwendet wird.
+// A session ID delivered by OpenCode is validated with sessionPattern
+// before it is used in a URL/queue/return value.
 func TestOpenCodeInvalidSessionIDRejected(t *testing.T) {
-	for _, badID := range []string{"../etc/passwd", "id mit leerzeichen", "id/slash", strings.Repeat("a", 129), "id?query=1"} {
+	for _, badID := range []string{"../etc/passwd", "id with spaces", "id/slash", strings.Repeat("a", 129), "id?query=1"} {
 		var msgCalls atomic.Int32
 		mux := http.NewServeMux()
 		mux.HandleFunc("POST /api/session", func(w http.ResponseWriter, r *http.Request) {
@@ -338,25 +338,25 @@ func TestOpenCodeInvalidSessionIDRejected(t *testing.T) {
 			w.Write([]byte(`{"data":{"id":"msg-x"}}`))
 		})
 		ts := httptest.NewServer(mux)
-		c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+		c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 		c.MaxRetries = 0
 		_, err := c.Prompt(context.Background(), "hi", "", "test-queue-id", testCreatedAt)
 		ts.Close()
 		if err == nil {
-			t.Fatalf("ungueltige Session-ID %q akzeptiert", badID)
+			t.Fatalf("invalid session ID %q accepted", badID)
 		}
 		if strings.Contains(err.Error(), badID) {
-			t.Fatalf("Session-ID in Fehlermeldung: %v", err)
+			t.Fatalf("session ID in error message: %v", err)
 		}
 		if msgCalls.Load() != 0 {
-			t.Fatalf("Message trotz ungueltiger Session-ID gesendet (%q)", badID)
+			t.Fatalf("message sent despite invalid session ID (%q)", badID)
 		}
 	}
 }
 
-// Idle-Outcome strikt: nur succeeded ist Erfolg. failed/interrupted
-// und ungueltige Werte (z. B. completed, leer) = Fehler/unknown,
-// Prompt genau einmal, keine Teilantwort.
+// Idle outcome strict: only succeeded is success. failed/interrupted
+// and invalid values (e.g. completed, empty) = error/unknown,
+// prompt exactly once, no partial reply.
 func TestOpenCodeV2IdleOutcomeStrict(t *testing.T) {
 	for _, outcome := range []string{"failed", "interrupted", "completed", "", "ok"} {
 		var promptCalls atomic.Int32
@@ -374,24 +374,24 @@ func TestOpenCodeV2IdleOutcomeStrict(t *testing.T) {
 		})
 		mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 			id, _ := lastMsgID.Load().(string)
-			w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"` + outcome + `"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"teil"}]},{"id":"` + id + `","type":"user"}]}`))
+			w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"` + outcome + `"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"partial"}]},{"id":"` + id + `","type":"user"}]}`))
 		})
 		ts := httptest.NewServer(mux)
-		c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+		c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 		c.PollInterval = time.Millisecond
 		res, err := c.Prompt(context.Background(), "hi", "sess-1", "q-outcome", testCreatedAt)
 		ts.Close()
 		if err == nil || res != nil || !IsDeliveryUnknown(err) {
-			t.Fatalf("outcome %q: res=%+v err=%v, erwartet unknown ohne Antwort", outcome, res, err)
+			t.Fatalf("outcome %q: res=%+v err=%v, expected unknown without a reply", outcome, res, err)
 		}
 		if promptCalls.Load() != 1 {
-			t.Fatalf("outcome %q: Prompt %d-mal statt 1", outcome, promptCalls.Load())
+			t.Fatalf("outcome %q: prompt %d times instead of 1", outcome, promptCalls.Load())
 		}
 	}
 }
 
-// Naechster User-Turn ohne Idle-Abschluss: kein Erfolg, keine
-// Teilantwort, unknown.
+// Next user turn without an idle close: no success, no
+// partial reply, unknown.
 func TestOpenCodeV2NextUserWithoutIdleUnknown(t *testing.T) {
 	var lastMsgID atomic.Value
 	mux := http.NewServeMux()
@@ -406,21 +406,21 @@ func TestOpenCodeV2NextUserWithoutIdleUnknown(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastMsgID.Load().(string)
-		// desc: naechster user, assistant (unser Turn), unser user. Kein idle.
-		w.Write([]byte(`{"data":[{"id":"u2","type":"user"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"teil"}]},{"id":"` + id + `","type":"user"}]}`))
+		// desc: next user, assistant (our turn), our user. No idle.
+		w.Write([]byte(`{"data":[{"id":"u2","type":"user"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"partial"}]},{"id":"` + id + `","type":"user"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	res, err := c.Prompt(context.Background(), "hi", "sess-1", "q-noidle", testCreatedAt)
 	if res != nil || !IsDeliveryUnknown(err) {
-		t.Fatalf("res=%+v err=%v, erwartet unknown ohne Teilantwort", res, err)
+		t.Fatalf("res=%+v err=%v, expected unknown without a partial reply", res, err)
 	}
 }
 
-// Session-Create: deterministische gueltige ID, verlorene Antwort
-// = unknown, genau ein Create-Versuch, kein Prompt.
+// Session create: deterministic valid ID, lost response
+// = unknown, exactly one create attempt, no prompt.
 func TestOpenCodeV2SessionCreateLostResponseUnknown(t *testing.T) {
 	var createCalls, promptCalls atomic.Int32
 	var createBody atomic.Value
@@ -430,7 +430,7 @@ func TestOpenCodeV2SessionCreateLostResponseUnknown(t *testing.T) {
 		raw, _ := io.ReadAll(r.Body)
 		createBody.Store(string(raw))
 		conn, _, _ := w.(http.Hijacker).Hijack()
-		conn.Close() // Session evtl. angelegt, Antwort verloren
+		conn.Close() // session possibly created, response lost
 	})
 	mux.HandleFunc("POST /api/session/{id}/prompt", func(w http.ResponseWriter, r *http.Request) {
 		promptCalls.Add(1)
@@ -438,7 +438,7 @@ func TestOpenCodeV2SessionCreateLostResponseUnknown(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.BackoffBase = time.Millisecond
 	_, err := c.Prompt(context.Background(), "hi", "", "queue-xyz", testCreatedAt)
 	if !IsDeliveryUnknown(err) || createCalls.Load() != 1 || promptCalls.Load() != 0 {
@@ -447,36 +447,36 @@ func TestOpenCodeV2SessionCreateLostResponseUnknown(t *testing.T) {
 	var b map[string]any
 	body, _ := createBody.Load().(string)
 	if json.Unmarshal([]byte(body), &b) != nil || b["id"] != sessionIDForQueue("queue-xyz", testCreatedAt) {
-		t.Fatalf("Create-Body ohne deterministische ID: %s", body)
+		t.Fatalf("create body without deterministic ID: %s", body)
 	}
 	id := sessionIDForQueue("queue-xyz", testCreatedAt)
 	if len(id) != 30 || !strings.HasPrefix(id, "ses_") {
-		t.Fatalf("Session-ID-Format falsch: %s", id)
+		t.Fatalf("session ID format wrong: %s", id)
 	}
 	for _, ch := range id[4:16] {
 		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
-			t.Fatalf("erste 12 Zeichen muessen Hex sein: %s", id)
+			t.Fatalf("first 12 characters must be hex: %s", id)
 		}
 	}
 	for _, ch := range id[16:] {
 		if !(ch >= '0' && ch <= '9' || ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z') {
-			t.Fatalf("restliche 14 Zeichen muessen Base62 sein: %s", id)
+			t.Fatalf("remaining 14 characters must be base62: %s", id)
 		}
 	}
 	if got, want := sessionIDMillis(t, id), testCreatedAt.UnixMilli()&(1<<36-1); got != want {
-		t.Fatalf("Session-ID-Zeitstempel falsch: %d != %d", got, want)
+		t.Fatalf("session ID timestamp wrong: %d != %d", got, want)
 	}
-	if sessionIDForQueue("queue-xyz", testCreatedAt) != id || sessionIDForQueue("andere", testCreatedAt) == id {
-		t.Fatal("Session-ID nicht deterministisch/eindeutig")
+	if sessionIDForQueue("queue-xyz", testCreatedAt) != id || sessionIDForQueue("other", testCreatedAt) == id {
+		t.Fatal("session ID not deterministic/unique")
 	}
 	if sessionIDForQueue("queue-xyz", testCreatedAt.Add(time.Millisecond)) == id {
-		t.Fatal("unterschiedlicher CreatedAt muss unterschiedliche ID ergeben")
+		t.Fatal("different CreatedAt must yield a different ID")
 	}
 }
 
-// Pagination: User-Nachricht erst auf aelterer Seite (cursor.next,
-// ohne order). Ergebnis wird korrekt erkannt; ohne User-Nachricht
-// in allen Seiten kein falsches Ergebnis (Timeout = unknown).
+// Pagination: the user message only on an older page (cursor.next,
+// without order). The outcome is recognised correctly; without a user message
+// on any page, no false outcome (timeout = unknown).
 func TestOpenCodeV2PaginationOlderPage(t *testing.T) {
 	var lastMsgID atomic.Value
 	var sawCursorNoOrder atomic.Bool
@@ -493,22 +493,22 @@ func TestOpenCodeV2PaginationOlderPage(t *testing.T) {
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastMsgID.Load().(string)
 		if r.URL.Query().Get("cursor") == "" {
-			// Neueste Seite: idle+assistant, User fehlt, aeltere Seite vorhanden.
-			w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"fertig"}]}],"cursor":{"next":"seite-2"}}`))
+			// Newest page: idle+assistant, user missing, older page present.
+			w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"done"}]}],"cursor":{"next":"page-2"}}`))
 			return
 		}
-		if r.URL.Query().Get("cursor") == "seite-2" && r.URL.Query().Get("order") == "" {
+		if r.URL.Query().Get("cursor") == "page-2" && r.URL.Query().Get("order") == "" {
 			sawCursorNoOrder.Store(true)
 		}
 		w.Write([]byte(`{"data":[{"id":"` + id + `","type":"user"}],"cursor":{}}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	res, err := c.Prompt(context.Background(), "hi", "sess-1", "q-page", testCreatedAt)
-	if err != nil || res.Text != "fertig" || !sawCursorNoOrder.Load() {
-		t.Fatalf("res=%+v err=%v cursorOhneOrder=%v", res, err, sawCursorNoOrder.Load())
+	if err != nil || res.Text != "done" || !sawCursorNoOrder.Load() {
+		t.Fatalf("res=%+v err=%v cursorWithoutOrder=%v", res, err, sawCursorNoOrder.Load())
 	}
 }
 
@@ -535,45 +535,45 @@ func TestOpenCodeSyntheticReplyRequestAndPoll(t *testing.T) {
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastMsgID.Load().(string)
 		w.Write([]byte(`{"data":[{"id":"i1","type":"idle","outcome":"succeeded"},` +
-			`{"id":"a1","type":"assistant","content":[{"type":"text","text":"Muse-Antwort"}]},` +
+			`{"id":"a1","type":"assistant","content":[{"type":"text","text":"Muse reply"}]},` +
 			`{"id":"` + id + `","type":"synthetic"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
-	res, err := c.SyntheticReply(context.Background(), "Muse-Antwort", "ses_orch", "reply-queue-1", "orig-queue-1", true)
-	if err != nil || res.SessionID != "ses_orch" || res.Text != "Muse-Antwort" {
+	res, err := c.SyntheticReply(context.Background(), "Muse reply", "ses_orch", "reply-queue-1", "orig-queue-1", true)
+	if err != nil || res.SessionID != "ses_orch" || res.Text != "Muse reply" {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	if promptCalls.Load() != 0 {
-		t.Fatalf("SyntheticReply darf /prompt nicht aufrufen: %d", promptCalls.Load())
+		t.Fatalf("SyntheticReply must not call /prompt: %d", promptCalls.Load())
 	}
 	if syntheticPath != "/api/session/ses_orch/synthetic" {
-		t.Fatalf("Synthetic-Pfad falsch: %s", syntheticPath)
+		t.Fatalf("synthetic path wrong: %s", syntheticPath)
 	}
 	var pb map[string]any
 	if json.Unmarshal([]byte(syntheticBody), &pb) != nil {
 		t.Fatal(syntheticBody)
 	}
 	if pb["id"] != syntheticMessageID("reply-queue-1") {
-		t.Fatalf("Synthetic-ID nicht deterministisch: %s", syntheticBody)
+		t.Fatalf("synthetic ID not deterministic: %s", syntheticBody)
 	}
-	if pb["text"] != "<background-result kind=\"muse\" queue=\"orig-queue-1\" state=\"completed\">\nMuse-Antwort\n</background-result>" {
-		t.Fatalf("Synthetic-Text falsch: %s", syntheticBody)
+	if pb["text"] != "<background-result kind=\"muse\" queue=\"orig-queue-1\" state=\"completed\">\nMuse reply\n</background-result>" {
+		t.Fatalf("synthetic text wrong: %s", syntheticBody)
 	}
-	if pb["description"] != "Muse-Antwort (Queue-ID orig-queue-1)" {
-		t.Fatalf("Synthetic-Beschreibung falsch: %s", syntheticBody)
+	if pb["description"] != "Muse reply (queue ID orig-queue-1)" {
+		t.Fatalf("synthetic description wrong: %s", syntheticBody)
 	}
 	meta, ok := pb["metadata"].(map[string]any)
-	if !ok || meta["source"] != "orb-muse" || meta["queueID"] != "orig-queue-1" {
-		t.Fatalf("Synthetic-Metadaten falsch: %s", syntheticBody)
+	if !ok || meta["source"] != "muse" || meta["queueID"] != "orig-queue-1" {
+		t.Fatalf("synthetic metadata wrong: %s", syntheticBody)
 	}
 	if pb["resume"] != true {
-		t.Fatalf("Synthetic-Resume falsch: %s", syntheticBody)
+		t.Fatalf("synthetic resume wrong: %s", syntheticBody)
 	}
 	if syntheticMessageID("reply-queue-1") == syntheticMessageID("reply-queue-2") {
-		t.Fatal("Synthetic-ID kollidiert")
+		t.Fatal("synthetic ID collides")
 	}
 }
 
@@ -596,18 +596,18 @@ func TestOpenCodeSyntheticReplyNoResumeReturnsImmediately(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollTimeout = time.Second
-	res, err := c.SyntheticReply(context.Background(), "Transport-Antwort", "ses_transport", "reply-queue-2", "orig-queue-2", false)
-	if err != nil || res.SessionID != "ses_transport" || res.Text != "Transport-Antwort" {
+	res, err := c.SyntheticReply(context.Background(), "transport reply", "ses_transport", "reply-queue-2", "orig-queue-2", false)
+	if err != nil || res.SessionID != "ses_transport" || res.Text != "transport reply" {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
 	if messageCalls.Load() != 0 {
-		t.Fatalf("resume=false darf nicht auf Assistant-Turn warten: %d", messageCalls.Load())
+		t.Fatalf("resume=false must not wait for the assistant turn: %d", messageCalls.Load())
 	}
 	var pb map[string]any
 	if json.Unmarshal([]byte(syntheticBody), &pb) != nil || pb["resume"] != false {
-		t.Fatalf("Synthetic-Resume=false fehlt: %s", syntheticBody)
+		t.Fatalf("synthetic resume=false missing: %s", syntheticBody)
 	}
 }
 
@@ -628,46 +628,46 @@ func TestOpenCodeSyntheticReplyPollTimeoutUnknown(t *testing.T) {
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	c.PollTimeout = 20 * time.Millisecond
 	res, err := c.SyntheticReply(context.Background(), "x", "ses_1", "q-timeout", "r", true)
 	if res != nil || !IsDeliveryUnknown(err) {
-		t.Fatalf("res=%+v err=%v, erwartet unknown", res, err)
+		t.Fatalf("res=%+v err=%v, expected unknown", res, err)
 	}
 	if syntheticCalls.Load() != 1 {
-		t.Fatalf("Synthetic-POST muss genau einmal erfolgen: %d", syntheticCalls.Load())
+		t.Fatalf("synthetic POST must happen exactly once: %d", syntheticCalls.Load())
 	}
 }
 
 func TestOpenCodeSyntheticReplyRejectsInvalidInput(t *testing.T) {
-	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-passwort")
+	c := NewOpenCodeClient("http://127.0.0.1:1", "opencode", "test-password")
 	cases := []struct {
 		name, text, session, key, replyTo string
 	}{
-		{"leerer Text", "  ", "ses_1", "q", "r"},
-		{"leere Session", "x", "", "q", "r"},
-		{"ungueltige Session", "x", "../x", "q", "r"},
-		{"ohne Reply-To", "x", "ses_1", "q", ""},
-		{"ungueltiges Reply-To", "x", "ses_1", "q", "../r"},
-		{"ohne Idempotenz", "x", "ses_1", "", "r"},
+		{"empty text", "  ", "ses_1", "q", "r"},
+		{"empty session", "x", "", "q", "r"},
+		{"invalid session", "x", "../x", "q", "r"},
+		{"without reply-to", "x", "ses_1", "q", ""},
+		{"invalid reply-to", "x", "ses_1", "q", "../r"},
+		{"without idempotency", "x", "ses_1", "", "r"},
 	}
 	for _, tc := range cases {
 		if _, err := c.SyntheticReply(context.Background(), tc.text, tc.session, tc.key, tc.replyTo, true); err == nil {
-			t.Fatalf("%s: akzeptiert", tc.name)
+			t.Fatalf("%s: accepted", tc.name)
 		}
 	}
 }
 
 func TestOpenCodeSyntheticReplyInvalidAcceptanceUnknown(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"data":{"id":"msg_falsch"}}`))
+		w.Write([]byte(`{"data":{"id":"msg_wrong"}}`))
 	}))
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	_, err := c.SyntheticReply(context.Background(), "x", "ses_1", "q", "r", true)
 	if !IsDeliveryUnknown(err) {
-		t.Fatalf("erwartet unknown, bekam %v", err)
+		t.Fatalf("expected unknown, got %v", err)
 	}
 }
 
@@ -685,16 +685,16 @@ func TestOpenCodeV2NextSyntheticWithoutIdleUnknown(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := lastMsgID.Load().(string)
-		// desc: naechster synthetischer Hinweis, assistant (unser Turn), unser synthetic. Kein idle.
-		w.Write([]byte(`{"data":[{"id":"s2","type":"synthetic"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"teil"}]},{"id":"` + id + `","type":"synthetic"}]}`))
+		// desc: next synthetic note, assistant (our turn), our synthetic. No idle.
+		w.Write([]byte(`{"data":[{"id":"s2","type":"synthetic"},{"id":"a1","type":"assistant","content":[{"type":"text","text":"partial"}]},{"id":"` + id + `","type":"synthetic"}]}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	res, err := c.SyntheticReply(context.Background(), "hi", "ses_1", "q-noidle-synth", "r", true)
 	if res != nil || !IsDeliveryUnknown(err) {
-		t.Fatalf("res=%+v err=%v, erwartet unknown ohne Teilantwort", res, err)
+		t.Fatalf("res=%+v err=%v, expected unknown without a partial reply", res, err)
 	}
 }
 
@@ -709,16 +709,16 @@ func TestOpenCodeV2PaginationMissingUserNoFalseResult(t *testing.T) {
 		w.Write([]byte(`{"data":{"id":"` + b.ID + `"}}`))
 	})
 	mux.HandleFunc("GET /api/session/{id}/message", func(w http.ResponseWriter, r *http.Request) {
-		// Fremder fertiger Turn, unsere User-ID nirgends.
-		w.Write([]byte(`{"data":[{"id":"i9","type":"idle","outcome":"succeeded"},{"id":"a9","type":"assistant","content":[{"type":"text","text":"fremd"}]},{"id":"u9","type":"user"}],"cursor":{}}`))
+		// A foreign finished turn, our user ID nowhere.
+		w.Write([]byte(`{"data":[{"id":"i9","type":"idle","outcome":"succeeded"},{"id":"a9","type":"assistant","content":[{"type":"text","text":"foreign"}]},{"id":"u9","type":"user"}],"cursor":{}}`))
 	})
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
-	c := NewOpenCodeClient(ts.URL, "opencode", "test-passwort")
+	c := NewOpenCodeClient(ts.URL, "opencode", "test-password")
 	c.PollInterval = time.Millisecond
 	c.PollTimeout = 30 * time.Millisecond
-	res, err := c.Prompt(context.Background(), "hi", "sess-1", "q-fremd", testCreatedAt)
+	res, err := c.Prompt(context.Background(), "hi", "sess-1", "q-foreign", testCreatedAt)
 	if res != nil || !IsDeliveryUnknown(err) {
-		t.Fatalf("res=%+v err=%v, erwartet unknown statt fremdem Ergebnis", res, err)
+		t.Fatalf("res=%+v err=%v, expected unknown instead of a foreign result", res, err)
 	}
 }

@@ -1,11 +1,15 @@
 package bridge
 
-// Rollentrennung Muse vs. OpenCode: Jede Rolle darf nur ihre eigenen
-// Routen/Richtungen. Diese Tests sind die Sicherheits-Spezifikation.
+// Role separation Muse vs. OpenCode: each role may use only its own
+// routes/directions. These tests are the security specification.
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -18,131 +22,131 @@ import (
 func mustCode(t *testing.T, got, want int, what string) {
 	t.Helper()
 	if got != want {
-		t.Fatalf("%s: HTTP %d, erwartet %d", what, got, want)
+		t.Fatalf("%s: HTTP %d, expected %d", what, got, want)
 	}
 }
 
-// Muse kann Aufgaben senden, OpenCode Ergebnisse, Muse holt ab und ackt/nackt.
+// Muse can send tasks, OpenCode results; Muse claims and acks/nacks.
 func TestRoleHappyPaths(t *testing.T) {
-	ts, q, claude := newTestServer(t, testConfig(), nil)
+	ts, q, muse := newTestServer(t, testConfig(), nil)
 	oc := ocClient(ts)
 	ctx := context.Background()
 
-	code, _, err := claude.Do(ctx, http.MethodPost, "/webhook/orb",
-		map[string]any{"kind": "prompt", "prompt": "Aufgabe"})
+	code, _, err := muse.Do(ctx, http.MethodPost, "/webhook/muse",
+		map[string]any{"kind": "prompt", "prompt": "Task"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustCode(t, code, http.StatusAccepted, "Muse Aufgabe senden")
+	mustCode(t, code, http.StatusAccepted, "Muse send task")
 
 	code, _, err = oc.Do(ctx, http.MethodPost, "/webhook/opencode",
-		map[string]any{"kind": "result", "text": "Ergebnis", "session_id": "ses-security-test"})
+		map[string]any{"kind": "result", "text": "Result", "session_id": "ses-security-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustCode(t, code, http.StatusAccepted, "OpenCode Ergebnis senden")
+	mustCode(t, code, http.StatusAccepted, "OpenCode send result")
 
-	code, raw, err := claude.Do(ctx, http.MethodPost, "/queue/claim",
-		map[string]any{"direction": DirToOrb})
+	code, raw, err := muse.Do(ctx, http.MethodPost, "/queue/claim",
+		map[string]any{"direction": DirToMuse})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mustCode(t, code, http.StatusOK, "Muse claim to_orb")
+	mustCode(t, code, http.StatusOK, "Muse claim to_muse")
 	var claim struct {
 		Item *Item `json:"item"`
 	}
 	if err := json.Unmarshal(raw, &claim); err != nil || claim.Item == nil {
-		t.Fatalf("claim-Antwort: %v %s", err, raw)
+		t.Fatalf("claim response: %v %s", err, raw)
 	}
-	// Nack stellt zurueck, erneuter Claim + Ack erledigt.
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/nack",
-		map[string]any{"id": claim.Item.ID, "error": "spaeter"})
-	mustCode(t, code, http.StatusOK, "Muse nack to_orb")
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/claim",
-		map[string]any{"direction": DirToOrb})
-	mustCode(t, code, http.StatusOK, "Muse re-claim to_orb")
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/ack",
+	// Nack requeues; a fresh claim plus ack completes it.
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/nack",
+		map[string]any{"id": claim.Item.ID, "error": "later"})
+	mustCode(t, code, http.StatusOK, "Muse nack to_muse")
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/claim",
+		map[string]any{"direction": DirToMuse})
+	mustCode(t, code, http.StatusOK, "Muse re-claim to_muse")
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/ack",
 		map[string]any{"id": claim.Item.ID})
-	mustCode(t, code, http.StatusOK, "Muse ack to_orb")
-	if got := q.List(DirToOrb, StatusPending, 10); len(got) != 0 {
-		t.Fatalf("to_orb nicht leer: %+v", got)
+	mustCode(t, code, http.StatusOK, "Muse ack to_muse")
+	if got := q.List(DirToMuse, StatusPending, 10); len(got) != 0 {
+		t.Fatalf("to_muse not empty: %+v", got)
 	}
 }
 
-// Muse kann to_opencode weder claimen noch ack/nacken, und keine
-// OpenCode-Ereignisse faelschen.
-func TestClaudeCannotTouchToOpenCodeOrForgeEvents(t *testing.T) {
-	ts, q, claude := newTestServer(t, testConfig(), nil)
+// Muse can neither claim nor ack/nack to_opencode, nor forge
+// OpenCode events.
+func TestMuseCannotTouchToOpenCodeOrForgeEvents(t *testing.T) {
+	ts, q, muse := newTestServer(t, testConfig(), nil)
 	ctx := context.Background()
-	code, raw, _ := claude.Do(ctx, http.MethodPost, "/webhook/orb",
-		map[string]any{"kind": "prompt", "prompt": "geheim"})
-	mustCode(t, code, http.StatusAccepted, "Aufgabe anlegen")
+	code, raw, _ := muse.Do(ctx, http.MethodPost, "/webhook/muse",
+		map[string]any{"kind": "prompt", "prompt": "secret"})
+	mustCode(t, code, http.StatusAccepted, "create task")
 	var queued struct {
 		Queued string `json:"queued"`
 	}
 	if err := json.Unmarshal(raw, &queued); err != nil || queued.Queued == "" {
-		t.Fatalf("queued-ID fehlt: %s", raw)
+		t.Fatalf("queued ID missing: %s", raw)
 	}
 
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/claim",
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/claim",
 		map[string]any{"direction": DirToOpenCode})
 	mustCode(t, code, http.StatusForbidden, "Muse claim to_opencode")
 
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/ack",
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/ack",
 		map[string]any{"id": queued.Queued})
-	mustCode(t, code, http.StatusForbidden, "Muse ack to_opencode-ID")
+	mustCode(t, code, http.StatusForbidden, "Muse ack to_opencode ID")
 
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/nack",
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/nack",
 		map[string]any{"id": queued.Queued, "error": "x"})
-	mustCode(t, code, http.StatusForbidden, "Muse nack to_opencode-ID")
+	mustCode(t, code, http.StatusForbidden, "Muse nack to_opencode ID")
 
-	// Nachricht unveraendert pending.
+	// Message unchanged and still pending.
 	it, err := q.Get(queued.Queued)
 	if err != nil || it.Status != StatusPending || it.Attempts != 0 {
-		t.Fatalf("to_opencode wurde manipuliert: %+v err=%v", it, err)
+		t.Fatalf("to_opencode was tampered with: %+v err=%v", it, err)
 	}
 
-	// Ereignis faelschen: Muse-Secret auf OpenCode-Route -> 403.
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/webhook/opencode",
-		map[string]any{"kind": "result", "text": "gefaelscht"})
-	mustCode(t, code, http.StatusForbidden, "Muse faelscht OpenCode-Ereignis")
-	if got := q.List(DirToOrb, StatusPending, 10); len(got) != 0 {
-		t.Fatalf("gefaelschtes Ereignis in Queue: %+v", got)
+	// Forge an event: Muse secret on the OpenCode route -> 403.
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": "forged"})
+	mustCode(t, code, http.StatusForbidden, "Muse forges OpenCode event")
+	if got := q.List(DirToMuse, StatusPending, 10); len(got) != 0 {
+		t.Fatalf("forged event in queue: %+v", got)
 	}
 	_ = ts
 }
 
-// OpenCode kann keine Aufgaben im Namen von Muse einreichen und nichts
-// claimen/bestaetigen.
+// OpenCode cannot submit tasks on behalf of Muse and cannot
+// claim or confirm anything.
 func TestOpenCodeCannotSubmitTasksOrClaim(t *testing.T) {
 	ts, q, _ := newTestServer(t, testConfig(), nil)
 	oc := ocClient(ts)
 	ctx := context.Background()
 
-	code, _, _ := oc.Do(ctx, http.MethodPost, "/webhook/orb",
-		map[string]any{"kind": "prompt", "prompt": "im Namen von Muse"})
-	mustCode(t, code, http.StatusForbidden, "OpenCode Aufgabe einreichen")
+	code, _, _ := oc.Do(ctx, http.MethodPost, "/webhook/muse",
+		map[string]any{"kind": "prompt", "prompt": "on behalf of Muse"})
+	mustCode(t, code, http.StatusForbidden, "OpenCode submit task")
 	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 0 {
-		t.Fatalf("OpenCode-Aufgabe in Queue: %+v", got)
+		t.Fatalf("OpenCode task in queue: %+v", got)
 	}
 	for _, path := range []string{"/queue/claim", "/queue/ack", "/queue/nack"} {
-		body := map[string]any{"direction": DirToOrb, "id": "x"}
+		body := map[string]any{"direction": DirToMuse, "id": "x"}
 		code, _, _ = oc.Do(ctx, http.MethodPost, path, body)
 		mustCode(t, code, http.StatusForbidden, "OpenCode "+path)
 	}
 }
 
-// Falsche Secrets, alte Timestamps und wiederverwendete Nonces.
+// Wrong secrets, stale timestamps, and reused nonces.
 func TestWrongSecretStaleAndReplayOverHTTP(t *testing.T) {
 	ts, _, _ := newTestServer(t, testConfig(), nil)
 	ctx := context.Background()
-	bad := NewClient(ts.URL, "komplett-falsches-secret-mit-32-zeichen!")
-	code, _, _ := bad.Do(ctx, http.MethodPost, "/webhook/orb",
+	bad := NewClient(ts.URL, "completely-wrong-secret-with-32-chars!!")
+	code, _, _ := bad.Do(ctx, http.MethodPost, "/webhook/muse",
 		map[string]any{"kind": "prompt", "prompt": "x"})
-	mustCode(t, code, http.StatusUnauthorized, "falsches Secret")
+	mustCode(t, code, http.StatusUnauthorized, "wrong secret")
 
-	// Manuell signierter Request: einmal ok, Replay abgelehnt,
-	// alter Timestamp abgelehnt, Signatur fuer andere Route abgelehnt.
+	// Manually signed request: accepted once, replay rejected,
+	// stale timestamp rejected, signature for another route rejected.
 	body := []byte(`{"kind":"prompt","prompt":"x"}`)
 	send := func(tsUnix int64, nonce, target, sig string) int {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+target, strings.NewReader(string(body)))
@@ -158,83 +162,89 @@ func TestWrongSecretStaleAndReplayOverHTTP(t *testing.T) {
 		return resp.StatusCode
 	}
 	now := time.Now().Unix()
-	sig := SignRequest(testSecret, "POST", "/webhook/orb", now, "nonce-http-replay-1", body)
-	mustCode(t, send(now, "nonce-http-replay-1", "/webhook/orb", sig), http.StatusAccepted, "erster Request")
-	mustCode(t, send(now, "nonce-http-replay-1", "/webhook/orb", sig), http.StatusUnauthorized, "Replay gleiche Nonce")
+	sig := SignRequest(testSecret, "POST", "/webhook/muse", now, "nonce-http-replay-1", body)
+	mustCode(t, send(now, "nonce-http-replay-1", "/webhook/muse", sig), http.StatusAccepted, "first request")
+	mustCode(t, send(now, "nonce-http-replay-1", "/webhook/muse", sig), http.StatusUnauthorized, "replay with same nonce")
 
 	old := time.Now().Add(-10 * time.Minute).Unix()
-	sigOld := SignRequest(testSecret, "POST", "/webhook/orb", old, "nonce-http-alt-12345", body)
-	mustCode(t, send(old, "nonce-http-alt-12345", "/webhook/orb", sigOld), http.StatusUnauthorized, "alter Timestamp")
+	sigOld := SignRequest(testSecret, "POST", "/webhook/muse", old, "nonce-http-old-12345", body)
+	mustCode(t, send(old, "nonce-http-old-12345", "/webhook/muse", sigOld), http.StatusUnauthorized, "stale timestamp")
 
-	// Signatur fuer /webhook/orb auf /queue/claim einspielen -> 401
-	// (Methode+Ziel sind mit-signiert).
-	sigCross := SignRequest(testSecret, "POST", "/webhook/orb", now, "nonce-http-cross-123", body)
-	mustCode(t, send(now, "nonce-http-cross-123", "/queue/claim", sigCross), http.StatusUnauthorized, "Cross-Route-Replay")
+	// Replaying a signature for /webhook/muse on /queue/claim -> 401
+	// (method and target are part of the signed data).
+	sigCross := SignRequest(testSecret, "POST", "/webhook/muse", now, "nonce-http-cross-123", body)
+	mustCode(t, send(now, "nonce-http-cross-123", "/queue/claim", sigCross), http.StatusUnauthorized, "cross-route replay")
 
-	// Altes Signaturschema ohne Methode/Ziel -> 401.
-	sigLegacy := Sign(testSecret, now, "nonce-http-legacy-12", body)
-	mustCode(t, send(now, "nonce-http-legacy-12", "/webhook/orb", sigLegacy), http.StatusUnauthorized, "Legacy-Signatur")
+	// Legacy signature schema without method/target -> 401.
+	mac := hmac.New(sha256.New, []byte(testSecret))
+	fmt.Fprintf(mac, "%d.%s.", now, "nonce-http-legacy-12")
+	mac.Write(body)
+	sigLegacy := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	mustCode(t, send(now, "nonce-http-legacy-12", "/webhook/muse", sigLegacy), http.StatusUnauthorized, "legacy signature")
 }
 
-// Ungueltige Richtungen, Parameter, Felder und Query-Strings.
+// Invalid directions, parameters, fields, and query strings.
 func TestInvalidDirectionsParamsAndPayloads(t *testing.T) {
-	ts, _, claude := newTestServer(t, testConfig(), nil)
+	ts, _, muse := newTestServer(t, testConfig(), nil)
 	oc := ocClient(ts)
 	ctx := context.Background()
 
-	for _, dir := range []string{"", "quatsch", "TO_ORB", "to_orb ", "../to_orb"} {
-		code, _, _ := claude.Do(ctx, http.MethodPost, "/queue/claim",
+	for _, dir := range []string{"", "garbage", "TO_MUSE", "to_muse ", "../to_muse"} {
+		code, _, _ := muse.Do(ctx, http.MethodPost, "/queue/claim",
 			map[string]any{"direction": dir})
 		mustCode(t, code, http.StatusBadRequest, "claim direction="+dir)
 	}
-	// Query-Parameter auf geschuetzter Route verboten.
-	code, _, _ := claude.Do(ctx, http.MethodPost, "/queue/claim?direction=to_opencode",
-		map[string]any{"direction": DirToOrb})
-	mustCode(t, code, http.StatusBadRequest, "Query-Parameter")
-	// Unbekannte Felder (Einschmuggeln) verboten.
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/webhook/orb",
+	// Query parameters are not allowed on a protected route.
+	code, _, _ := muse.Do(ctx, http.MethodPost, "/queue/claim?direction=to_opencode",
+		map[string]any{"direction": DirToMuse})
+	mustCode(t, code, http.StatusBadRequest, "query parameter")
+	// Unknown fields (smuggling) are not allowed.
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/webhook/muse",
 		map[string]any{"kind": "prompt", "prompt": "x", "tools": []string{"bash"}})
-	mustCode(t, code, http.StatusBadRequest, "unbekanntes Feld tools")
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/claim",
-		map[string]any{"direction": DirToOrb, "admin": true})
-	mustCode(t, code, http.StatusBadRequest, "unbekanntes Feld admin")
-	// Falsche kinds / interne Kinds nicht faelschbar.
+	mustCode(t, code, http.StatusBadRequest, "unknown field tools")
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/claim",
+		map[string]any{"direction": DirToMuse, "admin": true})
+	mustCode(t, code, http.StatusBadRequest, "unknown field admin")
+	// Wrong kinds / internal kinds cannot be forged.
 	code, _, _ = oc.Do(ctx, http.MethodPost, "/webhook/opencode",
 		map[string]any{"kind": "opencode_result", "text": "x"})
-	mustCode(t, code, http.StatusBadRequest, "kind opencode_result extern")
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/webhook/orb",
+	mustCode(t, code, http.StatusBadRequest, "external kind opencode_result")
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/webhook/muse",
 		map[string]any{"kind": "event", "prompt": "x"})
-	mustCode(t, code, http.StatusBadRequest, "kind event auf orb-Route")
-	// Fremde Session-ID verboten.
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/webhook/orb",
-		map[string]any{"kind": "prompt", "prompt": "x", "session_id": "fremde-session"})
-	mustCode(t, code, http.StatusForbidden, "fremde session_id")
-	// Lease ausserhalb der Grenzen.
-	code, _, _ = claude.Do(ctx, http.MethodPost, "/queue/claim",
-		map[string]any{"direction": DirToOrb, "lease_seconds": 99999})
-	mustCode(t, code, http.StatusBadRequest, "lease zu gross")
+	mustCode(t, code, http.StatusBadRequest, "kind event on Muse route")
+	// Foreign session ID is not allowed.
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/webhook/muse",
+		map[string]any{"kind": "prompt", "prompt": "x", "session_id": "foreign-session"})
+	mustCode(t, code, http.StatusForbidden, "foreign session_id")
+	// Lease outside the allowed bounds.
+	code, _, _ = muse.Do(ctx, http.MethodPost, "/queue/claim",
+		map[string]any{"direction": DirToMuse, "lease_seconds": 99999})
+	mustCode(t, code, http.StatusBadRequest, "lease too large")
 }
 
-// Config: getrennte Secrets Pflicht, OpenCode nur Loopback:4096,
-// Bridge nur Loopback; Produktion 8787, Integrationstest 20000-29999.
+// Config: separate secrets are required, OpenCode loopback:4096 only,
+// bridge loopback only; production 8787, integration tests 20000-29999.
 func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 	base := func() *Config {
-		return &Config{Host: "127.0.0.1", Port: 8787, ClaudeSecret: testSecret,
-			OpenCodeSecret: testOpenCodeSecret, MuseBearerToken: testMuseBearerToken, MaxBodyBytes: 1024,
-			MaxQueueItems: 100, MaxAttempts: 3, RatePerMinute: 120}
+		cfg := testConfig()
+		cfg.MaxBodyBytes = 1024
+		cfg.MaxQueueItems = 100
+		cfg.MaxAttempts = 3
+		cfg.RatePerMinute = 120
+		return cfg
 	}
 	if err := base().Validate(); err != nil {
 		t.Fatal(err)
 	}
 	c := base()
-	c.OpenCodeSecret = c.ClaudeSecret
+	c.OpenCodeSecret = c.MuseSecret
 	if err := c.Validate(); err == nil {
-		t.Fatal("identische Rollen-Secrets akzeptiert")
+		t.Fatal("identical role secrets accepted")
 	}
 	c = base()
 	c.OpenCodeSecret = ""
 	if err := c.Validate(); err == nil {
-		t.Fatal("fehlendes OpenCode-Secret akzeptiert")
+		t.Fatal("missing OpenCode secret accepted")
 	}
 	for _, u := range []string{
 		"http://192.168.1.10:4096", "http://127.0.0.1:8080",
@@ -244,54 +254,54 @@ func TestConfigRoleSecretsAndLoopbackOnly(t *testing.T) {
 		c = base()
 		c.OpenCodeURL = u
 		if err := c.Validate(); err == nil {
-			t.Fatalf("OPENCODE_URL %q akzeptiert", u)
+			t.Fatalf("OPENCODE_URL %q accepted", u)
 		}
 	}
 	c = base()
 	c.OpenCodeURL = "http://127.0.0.1:4096"
 	if err := c.Validate(); err == nil {
-		t.Fatal("OPENCODE_URL ohne Passwort akzeptiert")
+		t.Fatal("OPENCODE_URL without password accepted")
 	}
-	c.OpenCodePass = "test-passwort"
+	c.OpenCodePass = "test-password"
 	if err := c.Validate(); err != nil {
-		t.Fatalf("gueltige OPENCODE_URL mit Passwort abgelehnt: %v", err)
+		t.Fatalf("valid OPENCODE_URL with password rejected: %v", err)
 	}
 	for _, port := range []int{4096, 9999, 19999, 30000, 0, -1} {
 		c = base()
 		c.Port = port
 		if err := c.Validate(); err == nil {
-			t.Fatalf("unzulässiger Bridge-Port %d akzeptiert", port)
+			t.Fatalf("invalid bridge port %d accepted", port)
 		}
 	}
 	for _, port := range []int{20000, 23456, 29999} {
 		c = base()
 		c.Port = port
 		if err := c.Validate(); err != nil {
-			t.Fatalf("Integrationstest-Port %d abgelehnt: %v", port, err)
+			t.Fatalf("integration test port %d rejected: %v", port, err)
 		}
 	}
 	c = base()
 	c.Host = "0.0.0.0"
 	if err := c.Validate(); err == nil {
-		t.Fatal("0.0.0.0-Bind akzeptiert")
+		t.Fatal("0.0.0.0 bind accepted")
 	}
 }
 
-// Zwei aufeinanderfolgende JSON-Objekte im selben Request werden
-// abgelehnt (zweiter Decode muss io.EOF liefern, nicht dec.More()).
+// Two consecutive JSON objects in the same request are
+// rejected (the second decode must return io.EOF, not dec.More()).
 func TestTwoJSONObjectsRejected(t *testing.T) {
-	ts, q, claude := newTestServer(t, testConfig(), nil)
-	_ = claude
+	ts, q, muse := newTestServer(t, testConfig(), nil)
+	_ = muse
 	for i, body := range []string{
-		`{"kind":"prompt","prompt":"eins"}{"kind":"prompt","prompt":"zwei"}`,
-		`{"kind":"prompt","prompt":"eins"} {"x":1}`,
-		`{"kind":"prompt","prompt":"eins"} trailing`,
-		`{"kind":"prompt","prompt":"eins"}123`,
+		`{"kind":"prompt","prompt":"one"}{"kind":"prompt","prompt":"two"}`,
+		`{"kind":"prompt","prompt":"one"} {"x":1}`,
+		`{"kind":"prompt","prompt":"one"} trailing`,
+		`{"kind":"prompt","prompt":"one"}123`,
 	} {
 		now := time.Now().Unix()
 		nonce := "nonce-double-json-" + strconv.Itoa(i) + "-abcdefghij"
-		sig := SignRequest(testSecret, "POST", "/webhook/orb", now, nonce, []byte(body))
-		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/webhook/orb", strings.NewReader(body))
+		sig := SignRequest(testSecret, "POST", "/webhook/muse", now, nonce, []byte(body))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/webhook/muse", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(HeaderTimestamp, strconv.FormatInt(now, 10))
 		req.Header.Set(HeaderNonce, nonce)
@@ -301,22 +311,22 @@ func TestTwoJSONObjectsRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		mustCode(t, resp.StatusCode, http.StatusBadRequest, "zwei JSON-Objekte: "+body)
+		mustCode(t, resp.StatusCode, http.StatusBadRequest, "two JSON objects: "+body)
 	}
 	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 0 {
-		t.Fatalf("abgelehnte Doppel-JSON trotzdem gequeued: %+v", got)
+		t.Fatalf("rejected double JSON queued anyway: %+v", got)
 	}
-	// Direkt auf decodeStrict-Ebene, inkl. gueltigem Einzelobjekt.
+	// Directly at the decodeStrict level, including a valid single object.
 	var p payload
 	if err := decodeStrict([]byte(`{"kind":"prompt","prompt":"x"}`), &p); err != nil {
-		t.Fatalf("gueltiges Einzelobjekt abgelehnt: %v", err)
+		t.Fatalf("valid single object rejected: %v", err)
 	}
 	if err := decodeStrict([]byte(`{"kind":"prompt"}{"kind":"prompt"}`), &p); err == nil {
-		t.Fatal("decodeStrict akzeptiert zwei Objekte")
+		t.Fatal("decodeStrict accepts two objects")
 	}
 }
 
-// Logs enthalten weder Prompts, Antworten/Texte noch Secrets.
+// Logs contain neither prompts, replies/texts, nor secrets.
 func TestLogsContainNoPromptsAnswersOrSecrets(t *testing.T) {
 	cfg := testConfig()
 	q, err := NewQueue(":memory:", cfg.MaxQueueItems)
@@ -327,29 +337,29 @@ func TestLogsContainNoPromptsAnswersOrSecrets(t *testing.T) {
 	srv := NewServer(cfg, q, nil, slog.New(slog.NewTextHandler(&buf, nil)))
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	claude := NewClient(ts.URL, testSecret)
+	muse := NewClient(ts.URL, testSecret)
 	oc := ocClient(ts)
 	ctx := context.Background()
-	const promptMark = "PROMPT-MARKER-GEHEIM-12345"
-	const answerMark = "ANTWORT-MARKER-GEHEIM-67890"
-	if code, _, _ := claude.Do(ctx, http.MethodPost, "/webhook/orb",
+	const promptMark = "PROMPT-MARKER-SECRET-12345"
+	const answerMark = "ANSWER-MARKER-SECRET-67890"
+	if code, _, _ := muse.Do(ctx, http.MethodPost, "/webhook/muse",
 		map[string]any{"kind": "prompt", "prompt": promptMark}); code != http.StatusAccepted {
-		t.Fatalf("Aufgabe: HTTP %d", code)
+		t.Fatalf("task: HTTP %d", code)
 	}
 	if code, _, _ := oc.Do(ctx, http.MethodPost, "/webhook/opencode",
 		map[string]any{"kind": "result", "text": answerMark, "session_id": "ses-security-test"}); code != http.StatusAccepted {
-		t.Fatalf("Ergebnis: HTTP %d", code)
+		t.Fatalf("result: HTTP %d", code)
 	}
-	// Auch Fehlerpfade loggen: falsche Rolle + falsches Secret.
-	claude.Do(ctx, http.MethodPost, "/webhook/opencode",
+	// Log error paths too: wrong role plus wrong secret.
+	muse.Do(ctx, http.MethodPost, "/webhook/opencode",
 		map[string]any{"kind": "result", "text": answerMark, "session_id": "ses-security-test"})
-	bad := NewClient(ts.URL, "falsches-secret-mit-32-zeichen-laenge!")
-	bad.Do(ctx, http.MethodPost, "/webhook/orb",
+	bad := NewClient(ts.URL, "wrong-secret-with-32-character-length!")
+	bad.Do(ctx, http.MethodPost, "/webhook/muse",
 		map[string]any{"kind": "prompt", "prompt": promptMark})
 	logs := buf.String()
-	for _, forbidden := range []string{promptMark, answerMark, testSecret, testOpenCodeSecret} {
-		if strings.Contains(logs, forbidden) {
-			t.Fatalf("Log enthaelt verbotenen Inhalt %q:\n%s", forbidden, logs)
+	for _, banned := range []string{promptMark, answerMark, testSecret, testOpenCodeSecret} {
+		if strings.Contains(logs, banned) {
+			t.Fatalf("log contains banned content %q:\n%s", banned, logs)
 		}
 	}
 }

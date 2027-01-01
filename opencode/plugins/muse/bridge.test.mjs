@@ -9,6 +9,7 @@ import {
   unwrapMuseReply,
   watchMuseReply,
 } from "./bridge.ts"
+import { syntheticEvent } from "./test-fixtures.mjs"
 
 const SECRET = "opencode-plugin-test-secret-0123456789abcdef"
 
@@ -64,11 +65,11 @@ test("delegates with signed body and deduplicates retries", async () => {
       )
       if (req.headers["x-signature"] !== expected) {
         res.writeHead(401, { "Content-Type": "application/json" })
-        res.end('{"error":"ungueltige Signatur"}')
+        res.end('{"error":"invalid signature"}')
         return
       }
       res.writeHead(202, { "Content-Type": "application/json" })
-      res.end(JSON.stringify({ queued: "queue-1", direction: "to_orb", duplicate: requests.length > 1 }))
+      res.end(JSON.stringify({ queued: "queue-1", direction: "to_muse", duplicate: requests.length > 1 }))
     })
   })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
@@ -112,7 +113,7 @@ test("sends reply_resume=false for synchronous transport tasks", async () => {
     req.on("end", () => {
       body = JSON.parse(raw)
       res.writeHead(202, { "Content-Type": "application/json" })
-      res.end('{"queued":"queue-transport","direction":"to_orb","duplicate":false}')
+      res.end('{"queued":"queue-transport","direction":"to_muse","duplicate":false}')
     })
   })
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
@@ -165,23 +166,6 @@ test("definite 4xx rejection is not retried", async () => {
   }
 })
 
-function syntheticEvent(sessionID, queueID, text, metadata = {}) {
-  return {
-    type: "session.inbox.enqueued",
-    data: {
-      sessionID,
-      inboxID: `msg_${queueID}`,
-      item: {
-        type: "synthetic",
-        payload: {
-          text: `<background-result kind="muse" queue="${queueID}" state="completed">\n${text}\n</background-result>`,
-          description: `Muse-Antwort (Queue-ID ${queueID})`,
-          metadata: { source: "orb-muse", queueID, ...metadata },
-        },
-      },
-    },
-  }
-}
 
 function controlledInbox() {
   let pending
@@ -244,10 +228,10 @@ async function waitForPending(control) {
 }
 
 test("unwrapMuseReply removes only the matching wrapper", () => {
-  const wrapped = '<background-result kind="muse" queue="queue-1" state="completed">\nAntwort\n</background-result>'
-  assert.equal(unwrapMuseReply(wrapped, "queue-1"), "Antwort")
+  const wrapped = '<background-result kind="muse" queue="queue-1" state="completed">\nReply\n</background-result>'
+  assert.equal(unwrapMuseReply(wrapped, "queue-1"), "Reply")
   assert.equal(unwrapMuseReply(wrapped, "queue-2"), wrapped)
-  assert.equal(unwrapMuseReply("Klartext", "queue-1"), "Klartext")
+  assert.equal(unwrapMuseReply("plain text", "queue-1"), "plain text")
 })
 
 test("watchMuseReply correlates transport session, source and queue ID", async () => {
@@ -258,26 +242,26 @@ test("watchMuseReply correlates transport session, source and queue ID", async (
     type: "session.inbox.enqueued",
     data: {
       sessionID: "ses_other",
-      item: { type: "synthetic", payload: { text: "falsch", metadata: { source: "orb-muse", queueID: "queue-1" } } },
+      item: { type: "synthetic", payload: { text: "wrong", metadata: { source: "muse", queueID: "queue-1" } } },
     },
   })
-  control.push(syntheticEvent("ses_transport", "queue-other", "falsch"))
+  control.push(syntheticEvent("ses_transport", "queue-other", "wrong"))
   control.push({
     type: "session.inbox.enqueued",
     data: {
       sessionID: "ses_transport",
-      item: { type: "synthetic", payload: { text: "falsch", metadata: { source: "other", queueID: "queue-1" } } },
+      item: { type: "synthetic", payload: { text: "wrong", metadata: { source: "other", queueID: "queue-1" } } },
     },
   })
   control.push({
     type: "session.inbox.enqueued",
     data: {
       sessionID: "ses_transport",
-      item: { type: "user", payload: { text: "falsch" } },
+      item: { type: "user", payload: { text: "wrong" } },
     },
   })
-  control.push(syntheticEvent("ses_transport", "queue-1", "Antwort"))
-  assert.equal(await watcher.wait(), "Antwort")
+  control.push(syntheticEvent("ses_transport", "queue-1", "Reply"))
+  assert.equal(await watcher.wait(), "Reply")
   await watcher.close()
   assert.equal(control.pending, false)
 })
@@ -285,10 +269,10 @@ test("watchMuseReply correlates transport session, source and queue ID", async (
 test("watchMuseReply buffers a fast reply before expect", async () => {
   const control = controlledInbox()
   const watcher = watchMuseReply(control.subscribe, "ses_transport")
-  control.push(syntheticEvent("ses_transport", "queue-early", "fruehe Antwort"))
+  control.push(syntheticEvent("ses_transport", "queue-early", "early reply"))
   await waitForPending(control)
   watcher.expect("queue-early")
-  assert.equal(await watcher.wait(), "fruehe Antwort")
+  assert.equal(await watcher.wait(), "early reply")
   await watcher.close()
 })
 
@@ -298,12 +282,12 @@ test("watchMuseReply rejects on abort and on stream end without reply", async ()
   const aborted = watchMuseReply(control.subscribe, "ses_transport", abortController.signal)
   aborted.expect("queue-1")
   abortController.abort()
-  await assert.rejects(aborted.wait(), /abgebrochen/)
+  await assert.rejects(aborted.wait(), /aborted/)
   await aborted.close()
 
   const ended = watchMuseReply(async function* () {}, "ses_transport")
   ended.expect("queue-2")
-  await assert.rejects(ended.wait(), /Stream beendet/)
+  await assert.rejects(ended.wait(), /stream ended/)
   await ended.close()
 })
 
@@ -313,8 +297,8 @@ test("watchMuseReply close times out on a stream that ignores abort", async () =
     [Symbol.asyncIterator]() {
       signal.addEventListener("abort", () => (abortSeen = true))
       return {
-        // next() und return() kehren nie zurueck: der Stream ignoriert
-        // das Abort-Signal vollstaendig.
+        // next() and return() never return: the stream ignores the
+        // abort signal completely.
         next: () => new Promise(() => {}),
         return: () => new Promise(() => {}),
       }
@@ -326,7 +310,7 @@ test("watchMuseReply close times out on a stream that ignores abort", async () =
   await watcher.close()
   const elapsed = Date.now() - started
   assert.equal(abortSeen, true)
-  assert.ok(elapsed >= 40 && elapsed < 2000, `close dauerte ${elapsed} ms`)
+  assert.ok(elapsed >= 40 && elapsed < 2000, `close took ${elapsed} ms`)
 })
 
 test("watchMuseReply close survives cleanup errors", async () => {
@@ -334,14 +318,14 @@ test("watchMuseReply close survives cleanup errors", async () => {
     [Symbol.asyncIterator]() {
       return {
         next: () => new Promise(() => {}),
-        return: () => Promise.reject(new Error("cleanup kaputt")),
+        return: () => Promise.reject(new Error("cleanup failed")),
       }
     },
   })
   const watcher = watchMuseReply(failing, "ses_transport", undefined, { closeTimeoutMs: 50 })
   watcher.expect("queue-1")
-  // Darf nicht werfen und nicht haengen, obwohl return() ablehnt und
-  // next() nie zurueckkehrt.
+  // Must not throw or hang even though return() rejects and next()
+  // never returns.
   const started = Date.now()
   await watcher.close()
   assert.ok(Date.now() - started < 2000)
@@ -356,6 +340,6 @@ test("watchMuseReply close is idempotent and fast on a healthy stream", async ()
   const started = Date.now()
   await watcher.close()
   await watcher.close()
-  assert.ok(Date.now() - started < 1000, "gesunder Stream darf nicht auf den Timeout warten")
+  assert.ok(Date.now() - started < 1000, "a healthy stream must not wait for the timeout")
   assert.equal(control.pending, false)
 })
