@@ -306,3 +306,56 @@ test("watchMuseReply rejects on abort and on stream end without reply", async ()
   await assert.rejects(ended.wait(), /Stream beendet/)
   await ended.close()
 })
+
+test("watchMuseReply close times out on a stream that ignores abort", async () => {
+  let abortSeen = false
+  const stuck = (signal) => ({
+    [Symbol.asyncIterator]() {
+      signal.addEventListener("abort", () => (abortSeen = true))
+      return {
+        // next() und return() kehren nie zurueck: der Stream ignoriert
+        // das Abort-Signal vollstaendig.
+        next: () => new Promise(() => {}),
+        return: () => new Promise(() => {}),
+      }
+    },
+  })
+  const watcher = watchMuseReply(stuck, "ses_transport", undefined, { closeTimeoutMs: 50 })
+  watcher.expect("queue-1")
+  const started = Date.now()
+  await watcher.close()
+  const elapsed = Date.now() - started
+  assert.equal(abortSeen, true)
+  assert.ok(elapsed >= 40 && elapsed < 2000, `close dauerte ${elapsed} ms`)
+})
+
+test("watchMuseReply close survives cleanup errors", async () => {
+  const failing = () => ({
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise(() => {}),
+        return: () => Promise.reject(new Error("cleanup kaputt")),
+      }
+    },
+  })
+  const watcher = watchMuseReply(failing, "ses_transport", undefined, { closeTimeoutMs: 50 })
+  watcher.expect("queue-1")
+  // Darf nicht werfen und nicht haengen, obwohl return() ablehnt und
+  // next() nie zurueckkehrt.
+  const started = Date.now()
+  await watcher.close()
+  assert.ok(Date.now() - started < 2000)
+})
+
+test("watchMuseReply close is idempotent and fast on a healthy stream", async () => {
+  const control = controlledInbox()
+  const watcher = watchMuseReply(control.subscribe, "ses_transport", undefined, {
+    closeTimeoutMs: 5000,
+  })
+  watcher.expect("queue-1")
+  const started = Date.now()
+  await watcher.close()
+  await watcher.close()
+  assert.ok(Date.now() - started < 1000, "gesunder Stream darf nicht auf den Timeout warten")
+  assert.equal(control.pending, false)
+})

@@ -304,10 +304,13 @@ Workspace geladen.
 
 Dateien im Repo:
 
-- `opencode/plugins/orb-muse/index.ts` – V2-Plugin: registriert das Tool
-  `muse_delegate`, das synchrone Tool `muse_run` und den explizit
+- `opencode/plugins/orb-muse/index.ts` – V2-Plugin-Einstieg
+  (`Plugin.define`, id `orb-muse`).
+- `opencode/plugins/orb-muse/setup.ts` – Registrierung des Tools
+  `muse_delegate`, des synchronen Tools `muse_run` und des explizit
   nutzbaren Subagenten `muse-developer` (Modus `subagent`, ohne
-  automatische Fallback-Rolle).
+  automatische Fallback-Rolle); getrennt testbar mit gemocktem
+  OpenCode-Kontext (`index.test.mjs`).
 - `opencode/plugins/orb-muse/bridge.ts` – HMAC-v2-Signierung, Aufruf
   von `POST /webhook/opencode` und Korrelation der synthetischen
   `session.inbox.enqueued`-Antwort für `muse_run`.
@@ -397,6 +400,28 @@ und entfernt die Transport-Session anschließend wieder. Muse erhält
 keinen Workspace-Zugriff; OpenCode liefert den relevanten Kontext, wendet
 Patches/small-File-Inhalte an, testet und prüft selbst.
 
+**Transport-Session-ID (`ses_muse_` + 32 Hex): Beleglage und offene
+Punkte.** Die ID ist deterministisch aus aufrufender Session, Message-
+und Call-ID abgeleitet (SHA-256, `transportSessionID` in `bridge.ts`),
+damit ein Retry desselben Tool-Aufrufs dieselbe Transport-Session und
+denselben Idempotenz-Schlüssel nutzt. Aus diesem Repository belegbar:
+Die Bridge selbst akzeptiert das Format (ihre Session-ID-Prüfung ist
+`^[A-Za-z0-9_-]{1,128}$`, `server.go`), und die V2-API gibt laut
+Code-Kommentar in `opencode.go` eine bereits vorhandene Session mit
+caller-supplied `id` unverändert zurück. **Nicht** belegt und
+ausdrücklich **nicht** gegen eine laufende OpenCode-2.7.0-Installation
+live verifiziert: ob `ctx.session.create` in 2.7.0 eine ID außerhalb
+des nativen Formats (`ses_` + 12 Hex Zeitstempel + 14 Base62, siehe
+`sessionIDForQueue`) akzeptiert. Für die Transport-Session läuft kein
+Modell-Turn (nur synthetische Inbox-Zustellung mit `resume=false`),
+sodass die Gateway-Zeitstempelprüfung für Modell-Calls hier nicht
+greifen sollte; auch das ist eine Annahme, kein Live-Nachweis. Vor dem
+produktiven Einsatz ist einmal auf dem Host zu prüfen, ob OpenCode
+2.7.0 die `ses_muse_`-ID annimmt; falls nicht, muss die Ableitung auf
+das native Format umgestellt werden. Der Watcher-Teardown ist
+begrenzt (`close()` wartet höchstens 2 s, auch wenn der Event-Stream
+das Abort-Signal ignoriert), damit Cleanup und Tool-Call nie hängen.
+
 **Explizit-only und GitHub:** Muse wird für Coding, Review, Planung,
 Patches oder kleine Dateien nur genutzt, wenn der Nutzer Muse ausdrücklich
 angefragt; niemals als automatischer Fallback oder als OpenCode-Modell/
@@ -433,7 +458,7 @@ go test ./... -count=1
 go test ./... -race
 go vet ./...
 make docker-test   # echter Docker-Test mit frischem Volume
-node --test opencode/plugins/orb-muse/bridge.test.mjs  # Plugin-HMAC/Retry/Synthetic-Watcher
+node --test opencode/plugins/orb-muse/bridge.test.mjs opencode/plugins/orb-muse/index.test.mjs  # Plugin-HMAC/Retry/Watcher + Setup-Integration (Mocks)
 ```
 
 Der Docker-Integrationstest (`scripts/docker-integration-test.sh`)

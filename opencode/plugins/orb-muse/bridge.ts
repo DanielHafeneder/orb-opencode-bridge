@@ -67,11 +67,25 @@ export function unwrapMuseReply(text: string, queueID: string): string {
 // Korreliert wird ueber die eindeutige Transport-Session, die
 // orb-muse-Metadaten und die Queue-ID; die Subscription wird bei
 // Antwort/Abort geschlossen.
+export interface WatchOptions {
+  /** Obergrenze fuer den Teardown in close(); Standard 2000 ms. */
+  readonly closeTimeoutMs?: number
+}
+
+export const DEFAULT_CLOSE_TIMEOUT_MS = 2000
+
 export function watchMuseReply(
   subscribe: (signal: AbortSignal) => AsyncIterable<MuseSyntheticInboxEvent>,
   sessionID: string,
   signal?: AbortSignal,
+  options: WatchOptions = {},
 ): MuseReplyWatcher {
+  const closeTimeoutMs =
+    options.closeTimeoutMs !== undefined &&
+    Number.isFinite(options.closeTimeoutMs) &&
+    options.closeTimeoutMs >= 0
+      ? options.closeTimeoutMs
+      : DEFAULT_CLOSE_TIMEOUT_MS
   const controller = new AbortController()
   let settled = false
   let expectedQueueID: string | undefined
@@ -104,11 +118,16 @@ export function watchMuseReply(
   if (signal?.aborted) abort()
   else signal?.addEventListener("abort", onAbort, { once: true })
 
+  let iterator: AsyncIterator<MuseSyntheticInboxEvent> | undefined
   let done: Promise<void> = Promise.resolve()
   if (!signal?.aborted) {
     done = (async () => {
       try {
-        for await (const event of subscribe(controller.signal)) {
+        iterator = subscribe(controller.signal)[Symbol.asyncIterator]()
+        for (;;) {
+          const next = await iterator.next()
+          if (next.done) break
+          const event = next.value
           if (settled) break
           if (event?.type !== "session.inbox.enqueued") continue
           const data = event.data
@@ -165,10 +184,38 @@ export function watchMuseReply(
       if (!settled && expectedQueueID === undefined) fail(new Error("Muse-Queue-ID wurde nicht gesetzt"))
       return reply
     },
+    // Begrenzter Teardown: Abort ausloesen, dem Stream per
+    // iterator.return() die Chance zum Aufraeumen geben, aber nie
+    // laenger als closeTimeoutMs warten. Ein Stream, der das
+    // Abort-Signal ignoriert oder dessen next()/return() nie
+    // zurueckkehrt, darf close() (und damit den Tool-Call und das
+    // Session-Cleanup in index.ts) nicht blockieren. Der
+    // Hintergrund-Task ist dann abort-signalisiert und seine
+    // Promise mit einem Catch versehen, sodass weder ein
+    // unhandled rejection noch ein unkontrollierter Task bleibt.
+    // Cleanup-Fehler werden bewusst nicht geworfen, damit sie ein
+    // bereits vorliegendes Ergebnis nicht maskieren.
     close: async () => {
       controller.abort()
-      await done
       signal?.removeEventListener("abort", onAbort)
+      const cleanup = (async () => {
+        try {
+          await iterator?.return?.()
+        } catch {}
+        await done.catch(() => {})
+      })()
+      void cleanup.catch(() => {})
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          cleanup,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, closeTimeoutMs)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
     },
   }
 }
