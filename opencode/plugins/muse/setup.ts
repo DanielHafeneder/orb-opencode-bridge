@@ -41,6 +41,84 @@ Report files changed, checks run and their results, and any remaining risks or q
 
 const GITHUB_FIELDS = ["repo", "branch", "base_commit", "instructions"] as const
 
+export const DEFAULT_MUSE_RUN_TIMEOUT_MS = 1800000
+
+// museRunTimeoutMs bounds only the local wait for an accepted/queued
+// muse_run task. It is separate from the bridge HTTP request timeout
+// in bridge.ts, which is unchanged.
+export function resolveMuseRunTimeoutMs(options: any): number {
+  const value = options?.museRunTimeoutMs
+  if (value === undefined) return DEFAULT_MUSE_RUN_TIMEOUT_MS
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error(
+      "Invalid plugin option museRunTimeoutMs: expected a positive integer number of milliseconds",
+    )
+  }
+  return value
+}
+
+type TimerDeps = {
+  setTimeout: (fn: () => void, ms: number) => any
+  clearTimeout: (timer: any) => void
+}
+
+// Race the correlated reply against the wait deadline and caller
+// abort with exactly one settlement. The deadline is armed by the
+// caller only after the bridge has accepted/queued the task.
+// Timeout and abort stop local waiting only: neither sends a bridge
+// cancellation nor changes queued work. Timer and abort listener are
+// cleaned up on every outcome; watcher/transport cleanup stays with
+// the caller's finally block.
+export function waitForMuseReply(
+  watcher: { wait: () => Promise<string> },
+  timeoutMs: number,
+  signal: any,
+  timers: TimerDeps = { setTimeout, clearTimeout },
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let settled = false
+    let timer: any
+    const cleanup = () => {
+      if (timer !== undefined) timers.clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+    }
+    const settle = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      fn()
+    }
+    const onAbort = () =>
+      settle(() =>
+        reject(
+          new Error(
+            "Muse run wait aborted by caller; the queued task may continue and its reply may no longer be delivered to this completed call",
+          ),
+        ),
+      )
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    timer = timers.setTimeout(
+      () =>
+        settle(() =>
+          reject(
+            new Error(
+              `Muse run timed out after ${timeoutMs} ms waiting for a reply; the queued task may continue and its reply may no longer be delivered to this completed call`,
+            ),
+          ),
+        ),
+      timeoutMs,
+    )
+    watcher.wait().then(
+      (reply) => settle(() => resolve(reply)),
+      (error) => settle(() => reject(error)),
+    )
+  })
+}
+
 function parseTaskObject(task: any): any | undefined {
   try {
     const parsed = JSON.parse(task)
@@ -100,7 +178,10 @@ function formatGithubReply(reply: string, queueID: string): { content: string; s
 // Registration kept separate from index.ts so it can be integration
 // tested with a mocked OpenCode context (index.test.mjs).
 // Schema is injected (effect/Schema in production).
-export async function setupMuse(ctx: any, Schema: any): Promise<void> {
+export async function setupMuse(ctx: any, Schema: any, timers?: TimerDeps): Promise<void> {
+    // Validate during plugin setup, before registering anything, so a
+    // bad museRunTimeoutMs fails fast with a clear configuration error.
+    const museRunTimeoutMs = resolveMuseRunTimeoutMs(ctx.options)
     await ctx.agent.transform((agents) => {
       agents.update("muse-developer", (agent) => {
         agent.description =
@@ -183,7 +264,9 @@ export async function setupMuse(ctx: any, Schema: any): Promise<void> {
               signal: context.signal,
             })
             watcher.expect(result.queued)
-            const reply = await watcher.wait()
+            // Arm the wait deadline only now, after the bridge has
+            // accepted/queued the task.
+            const reply = await waitForMuseReply(watcher, museRunTimeoutMs, context.signal, timers)
             if (resolvedMode === "github") {
               const formatted = formatGithubReply(reply, result.queued)
               return {

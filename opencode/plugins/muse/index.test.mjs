@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import test from "node:test"
-import { setupMuse } from "./setup.ts"
+import { setupMuse, resolveMuseRunTimeoutMs, waitForMuseReply, DEFAULT_MUSE_RUN_TIMEOUT_MS } from "./setup.ts"
 import { transportSessionID } from "./bridge.ts"
 import { syntheticEvent } from "./test-fixtures.mjs"
 
@@ -51,7 +51,7 @@ function fakeCtx(overrides = {}) {
     event: {
       subscribe: (input) => {
         calls.subscribed.push(input)
-        return overrides.events ?? (async function* () {})()
+        return typeof overrides.events === "function" ? overrides.events(input) : overrides.events ?? (async function* () {})()
       },
     },
   }
@@ -321,4 +321,240 @@ test("index.ts wires Plugin.define with setupMuse (static)", async () => {
   assert.match(src, /Plugin\.define\(\{/)
   assert.match(src, /id:\s*"muse"/)
   assert.match(src, /await setupMuse\(ctx, Schema\)/)
+})
+
+
+// --- Task 2: museRunTimeoutMs wait timeout ---
+
+function fakeTimers() {
+  const scheduled = []
+  return {
+    scheduled,
+    setTimeout: (fn, ms) => {
+      const timer = { fn, ms, cleared: false, fired: false }
+      scheduled.push(timer)
+      return timer
+    },
+    clearTimeout: (timer) => { timer.cleared = true },
+    fire: (timer) => { timer.fired = true; timer.fn() },
+  }
+}
+
+function fakeSignal() {
+  const listeners = new Set()
+  return {
+    aborted: false,
+    listeners,
+    addEventListener: (type, fn) => { if (type === "abort") listeners.add(fn) },
+    removeEventListener: (type, fn) => { if (type === "abort") listeners.delete(fn) },
+    abort() {
+      this.aborted = true
+      for (const fn of [...listeners]) fn()
+    },
+  }
+}
+
+function controllableEvents() {
+  const queue = []
+  let notify
+  const iterable = {
+    [Symbol.asyncIterator]() {
+      return {
+        next: () =>
+          queue.length
+            ? Promise.resolve({ value: queue.shift(), done: false })
+            : new Promise((resolve) => { notify = resolve }),
+        return: async () => {
+          if (notify) { const n = notify; notify = undefined; n({ done: true }) }
+          return { done: true }
+        },
+      }
+    },
+  }
+  return {
+    iterable,
+    push(event) {
+      if (notify) { const n = notify; notify = undefined; n({ value: event, done: false }) }
+      else queue.push(event)
+    },
+  }
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+
+test("museRunTimeoutMs defaults to 1800000 and accepts positive integers", () => {
+  assert.equal(DEFAULT_MUSE_RUN_TIMEOUT_MS, 1800000)
+  assert.equal(resolveMuseRunTimeoutMs({}), 1800000)
+  assert.equal(resolveMuseRunTimeoutMs(undefined), 1800000)
+  assert.equal(resolveMuseRunTimeoutMs({ museRunTimeoutMs: 1 }), 1)
+  assert.equal(resolveMuseRunTimeoutMs({ museRunTimeoutMs: 1234 }), 1234)
+})
+
+test("setup rejects invalid museRunTimeoutMs before registering", async () => {
+  for (const value of [0, -1, 1.5, "1000", Number.NaN, Number.POSITIVE_INFINITY, null, true]) {
+    const { ctx, calls } = fakeCtx({ options: { museRunTimeoutMs: value } })
+    await assert.rejects(setupMuse(ctx, FakeSchema), /museRunTimeoutMs.*positive integer/)
+    assert.equal(calls.agents.length, 0)
+    assert.equal(calls.tools.length, 0)
+  }
+})
+
+test("waitForMuseReply reply before deadline settles once and cleans up", async () => {
+  const timers = fakeTimers()
+  const signal = fakeSignal()
+  let resolveReply
+  const watcher = { wait: () => new Promise((resolve) => { resolveReply = resolve }) }
+  const pending = waitForMuseReply(watcher, 5000, signal, timers)
+  assert.equal(timers.scheduled.length, 1)
+  assert.equal(timers.scheduled[0].ms, 5000)
+  assert.equal(signal.listeners.size, 1)
+  resolveReply("ok")
+  assert.equal(await pending, "ok")
+  assert.equal(timers.scheduled[0].cleared, true)
+  assert.equal(signal.listeners.size, 0)
+  timers.fire(timers.scheduled[0])
+  assert.equal(await pending, "ok")
+})
+
+test("waitForMuseReply deadline before reply times out locally and cleans up", async () => {
+  const timers = fakeTimers()
+  const signal = fakeSignal()
+  let resolveReply
+  const watcher = { wait: () => new Promise((resolve) => { resolveReply = resolve }) }
+  const pending = waitForMuseReply(watcher, 5000, signal, timers)
+  const assertion = assert.rejects(pending, /timed out after 5000 ms.*queued task may continue.*may no longer be delivered/)
+  timers.fire(timers.scheduled[0])
+  await assertion
+  assert.equal(signal.listeners.size, 0)
+  resolveReply("late")
+  await tick()
+  await assert.rejects(pending, /timed out/)
+})
+
+test("waitForMuseReply caller abort stops local waiting and cleans up", async () => {
+  const timers = fakeTimers()
+  const signal = fakeSignal()
+  const watcher = { wait: () => new Promise(() => {}) }
+  const pending = waitForMuseReply(watcher, 5000, signal, timers)
+  const assertion = assert.rejects(pending, /aborted by caller.*queued task may continue/)
+  signal.abort()
+  await assertion
+  assert.equal(timers.scheduled[0].cleared, true)
+  assert.equal(signal.listeners.size, 0)
+})
+
+test("waitForMuseReply reply/deadline race settles exactly once both orders", async () => {
+  for (const order of ["reply-first", "deadline-first"]) {
+    const timers = fakeTimers()
+    const signal = fakeSignal()
+    let resolveReply
+    const watcher = { wait: () => new Promise((resolve) => { resolveReply = resolve }) }
+    const pending = waitForMuseReply(watcher, 5000, signal, timers)
+    let settlements = 0
+    pending.then(() => settlements++, () => settlements++)
+    if (order === "reply-first") {
+      resolveReply("won")
+      await tick()
+      timers.fire(timers.scheduled[0])
+      assert.equal(await pending, "won")
+    } else {
+      timers.fire(timers.scheduled[0])
+      resolveReply("late")
+      await assert.rejects(pending, /timed out/)
+    }
+    await tick()
+    assert.equal(settlements, 1)
+    assert.equal(signal.listeners.size, 0)
+  }
+})
+
+test("muse_run arms default deadline only after bridge acceptance, reply cleans up", async () => {
+  let releaseBridge
+  let requestSeen
+  const seen = new Promise((resolve) => { requestSeen = resolve })
+  const bridge = await bridgeServer((_req, res) => {
+    requestSeen()
+    releaseBridge = () => {
+      res.writeHead(202, { "Content-Type": "application/json" })
+      res.end('{"queued":"q-wait","duplicate":false}')
+    }
+  })
+  const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+  const events = controllableEvents()
+  const timers = fakeTimers()
+  const signal = fakeSignal()
+  try {
+    const { ctx, calls } = fakeCtx({ options: { bridgeURL: bridge.url }, events: events.iterable })
+    await setupMuse(ctx, FakeSchema, timers)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const pending = run.execute({ task: "Review" }, { ...toolContext, signal })
+    await seen
+    await tick()
+    assert.equal(timers.scheduled.length, 0, "deadline must not be armed before acceptance")
+    releaseBridge()
+    for (let i = 0; i < 50 && timers.scheduled.length === 0; i++) await tick()
+    assert.equal(timers.scheduled.length, 1)
+    assert.equal(timers.scheduled[0].ms, 1800000)
+    events.push(syntheticEvent(transportID, "q-wait", "Done"))
+    const result = await pending
+    assert.match(result.content, /Done/)
+    assert.equal(timers.scheduled[0].cleared, true)
+    assert.deepEqual(calls.removed, [{ sessionID: transportID }])
+  } finally {
+    await bridge.close()
+  }
+})
+
+test("muse_run timeout after acceptance cleans watcher and transport, no cancellation request", async () => {
+  const bridge = await bridgeServer((_req, res) => {
+    res.writeHead(202, { "Content-Type": "application/json" })
+    res.end('{"queued":"q-timeout","duplicate":false}')
+  })
+  const transportID = transportSessionID("ses_user", "msg_1", "call_1")
+  const events = controllableEvents()
+  const timers = fakeTimers()
+  try {
+    const { ctx, calls } = fakeCtx({
+      options: { bridgeURL: bridge.url, museRunTimeoutMs: 1234 },
+      events: events.iterable,
+    })
+    await setupMuse(ctx, FakeSchema, timers)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    const pending = run.execute({ task: "Review" }, toolContext)
+    for (let i = 0; i < 50 && timers.scheduled.length === 0; i++) await tick()
+    assert.equal(timers.scheduled[0].ms, 1234)
+    const assertion = assert.rejects(pending, /timed out after 1234 ms.*queued task may continue/)
+    timers.fire(timers.scheduled[0])
+    await assertion
+    assert.deepEqual(calls.removed, [{ sessionID: transportID }])
+    assert.equal(bridge.requests.length, 1, "timeout must not send a bridge cancellation")
+  } finally {
+    await bridge.close()
+  }
+})
+
+test("muse_run same tool-call identity dedupes, new call is distinct", async () => {
+  const bridge = await bridgeServer((_req, res) => {
+    res.writeHead(202, { "Content-Type": "application/json" })
+    res.end('{"queued":"q-idem","duplicate":false}')
+  })
+  try {
+    const { ctx, calls } = fakeCtx({
+      options: { bridgeURL: bridge.url },
+      events: (input) => (async function* () {
+        yield syntheticEvent(calls.created[calls.created.length - 1].id, "q-idem", "Reply")
+      })(),
+    })
+    await setupMuse(ctx, FakeSchema)
+    const run = calls.tools.find((t) => t.name === "muse_run")
+    await run.execute({ task: "Review" }, toolContext)
+    await run.execute({ task: "Review" }, toolContext)
+    await run.execute({ task: "Review" }, { ...toolContext, id: "call_2" })
+    assert.equal(bridge.requests[0].body.idempotency_key, bridge.requests[1].body.idempotency_key)
+    assert.equal(bridge.requests[0].body.session_id, bridge.requests[1].body.session_id)
+    assert.notEqual(bridge.requests[0].body.idempotency_key, bridge.requests[2].body.idempotency_key)
+    assert.notEqual(bridge.requests[0].body.session_id, bridge.requests[2].body.session_id)
+  } finally {
+    await bridge.close()
+  }
 })
