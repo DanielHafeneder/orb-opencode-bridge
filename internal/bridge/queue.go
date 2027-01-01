@@ -110,6 +110,9 @@ type Item struct {
 	// ReplyTo: bei Muse-Rueckantworten die ID des to_orb-Auftrags,
 	// dessen Orchestrator-Session fortgesetzt wird (Korrelation).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// ReplyResume: auf Rueckantworten vom urspruenglichen to_orb-Auftrag
+	// uebernommen; nil bedeutet Standard true (Agent-Turn starten).
+	ReplyResume *bool `json:"reply_resume,omitempty"`
 }
 
 // event ist ein Eintrag im append-only Log. Der Zustand wird beim Start
@@ -526,13 +529,14 @@ func (q *Queue) Add(direction, kind string, payload json.RawMessage, idempotency
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.addLocked(direction, kind, payload, idempotencyKey)
+	return q.addLocked(direction, kind, payload, idempotencyKey, nil)
 }
 
 // addLocked wie Add, Aufrufer haelt q.mu. So koennen zusammengesetzte
 // Operationen (AddReply) Statuspruefung und Einreihung atomar unter
-// demselben Lock ausfuehren.
-func (q *Queue) addLocked(direction, kind string, payload json.RawMessage, idempotencyKey string) (item *Item, duplicate bool, err error) {
+// demselben Lock ausfuehren. inheritedReplyResume uebernimmt bei
+// Rueckantworten die Transport-Einstellung des urspruenglichen Auftrags.
+func (q *Queue) addLocked(direction, kind string, payload json.RawMessage, idempotencyKey string, inheritedReplyResume *bool) (item *Item, duplicate bool, err error) {
 	if idempotencyKey != "" {
 		if id, ok := q.byIdem[idemKey(direction, idempotencyKey)]; ok {
 			cp := *q.items[id]
@@ -566,14 +570,21 @@ func (q *Queue) addLocked(direction, kind string, payload json.RawMessage, idemp
 	// und nicht nur im rohen Payload versteckt ist. Ungueltige/
 	// fehlende Felder bleiben leer; Validierung macht der Server.
 	var corr struct {
-		SessionID string `json:"session_id"`
-		ReplyTo   string `json:"reply_to"`
+		SessionID   string `json:"session_id"`
+		ReplyTo     string `json:"reply_to"`
+		ReplyResume *bool  `json:"reply_resume"`
 	}
 	_ = json.Unmarshal(payload, &corr)
+	replyResume := corr.ReplyResume
+	if inheritedReplyResume != nil {
+		v := *inheritedReplyResume
+		replyResume = &v
+	}
 	now := q.now().UTC()
 	it := &Item{
 		SessionID:      corr.SessionID,
 		ReplyTo:        corr.ReplyTo,
+		ReplyResume:    replyResume,
 		ID:             newID(),
 		Direction:      direction,
 		Kind:           kind,
@@ -644,7 +655,7 @@ func (q *Queue) AddReply(replyTo, sessionID, kind string, payload json.RawMessag
 			cp := *existing
 			return &cp, true, nil
 		}
-		return q.addLocked(DirToOpenCode, kind, payload, "reply:"+replyTo)
+		return q.addLocked(DirToOpenCode, kind, payload, "reply:"+replyTo, orig.ReplyResume)
 	case StatusDone:
 		if existing != nil {
 			cp := *existing

@@ -19,6 +19,7 @@ export interface DelegateInput {
   readonly messageID: string
   readonly callID: string
   readonly task: string
+  readonly replyResume?: boolean
   readonly signal?: AbortSignal
   readonly fetchImpl?: typeof fetch
   readonly timeoutMs?: number
@@ -27,6 +28,196 @@ export interface DelegateInput {
 export interface DelegateResult {
   readonly queued: string
   readonly duplicate: boolean
+}
+
+export interface MuseSyntheticInboxEvent {
+  readonly type: string
+  readonly data?: {
+    readonly sessionID?: string
+    readonly inboxID?: string
+    readonly item?: {
+      readonly type?: string
+      readonly payload?: {
+        readonly text?: string
+        readonly description?: string
+        readonly metadata?: Readonly<Record<string, unknown>>
+      }
+    }
+  }
+}
+
+export interface MuseReplyWatcher {
+  /** Legt die erwartete Queue-ID fest; frueher eingetroffene Antworten werden gepuffert. */
+  readonly expect: (queueID: string) => void
+  readonly wait: () => Promise<string>
+  readonly close: () => Promise<void>
+}
+
+export function unwrapMuseReply(text: string, queueID: string): string {
+  const prefix = `<background-result kind="muse" queue="${queueID}" state="completed">\n`
+  const suffix = "\n</background-result>"
+  if (text.startsWith(prefix) && text.endsWith(suffix)) {
+    return text.slice(prefix.length, text.length - suffix.length)
+  }
+  return text
+}
+
+// watchMuseReply startet die Event-Subscription bevor die Aufgabe an die
+// Bridge geht, damit auch eine sehr schnelle Antwort nicht verloren geht.
+// Korreliert wird ueber die eindeutige Transport-Session, die
+// orb-muse-Metadaten und die Queue-ID; die Subscription wird bei
+// Antwort/Abort geschlossen.
+export interface WatchOptions {
+  /** Obergrenze fuer den Teardown in close(); Standard 2000 ms. */
+  readonly closeTimeoutMs?: number
+}
+
+export const DEFAULT_CLOSE_TIMEOUT_MS = 2000
+
+export function watchMuseReply(
+  subscribe: (signal: AbortSignal) => AsyncIterable<MuseSyntheticInboxEvent>,
+  sessionID: string,
+  signal?: AbortSignal,
+  options: WatchOptions = {},
+): MuseReplyWatcher {
+  const closeTimeoutMs =
+    options.closeTimeoutMs !== undefined &&
+    Number.isFinite(options.closeTimeoutMs) &&
+    options.closeTimeoutMs >= 0
+      ? options.closeTimeoutMs
+      : DEFAULT_CLOSE_TIMEOUT_MS
+  const controller = new AbortController()
+  let settled = false
+  let expectedQueueID: string | undefined
+  let streamError: Error | undefined
+  const buffered = new Map<string, string>()
+  let resolveReply: (text: string) => void = () => {}
+  let rejectReply: (error: Error) => void = () => {}
+  const reply = new Promise<string>((resolve, reject) => {
+    resolveReply = resolve
+    rejectReply = reject
+  })
+  // Eine spaetere wait()-Registrierung darf keinen unhandled rejection ausloesen.
+  void reply.catch(() => {})
+
+  const settle = (text: string) => {
+    if (settled) return
+    settled = true
+    resolveReply(text)
+  }
+  const fail = (error: Error) => {
+    if (settled) return
+    settled = true
+    rejectReply(error)
+  }
+  const abort = () => {
+    controller.abort()
+    fail(new Error("Muse-Antwort abgebrochen"))
+  }
+  const onAbort = () => abort()
+  if (signal?.aborted) abort()
+  else signal?.addEventListener("abort", onAbort, { once: true })
+
+  let iterator: AsyncIterator<MuseSyntheticInboxEvent> | undefined
+  let done: Promise<void> = Promise.resolve()
+  if (!signal?.aborted) {
+    done = (async () => {
+      try {
+        iterator = subscribe(controller.signal)[Symbol.asyncIterator]()
+        for (;;) {
+          const next = await iterator.next()
+          if (next.done) break
+          const event = next.value
+          if (settled) break
+          if (event?.type !== "session.inbox.enqueued") continue
+          const data = event.data
+          if (!data || data.sessionID !== sessionID) continue
+          const item = data.item
+          if (item?.type !== "synthetic") continue
+          const payload = item.payload
+          const metadata = payload?.metadata
+          if (!metadata || metadata.source !== "orb-muse") continue
+          const queueID = typeof metadata.queueID === "string" ? metadata.queueID : ""
+          const text = payload?.text
+          if (!queueID || typeof text !== "string" || !text) continue
+          if (expectedQueueID !== undefined) {
+            if (queueID === expectedQueueID) settle(unwrapMuseReply(text, queueID))
+            continue
+          }
+          // Antwort kann eintreffen, bevor delegateToMuse die Queue-ID
+          // zurueckgeliefert hat. Dann bis expect() puffern.
+          if (!buffered.has(queueID)) buffered.set(queueID, unwrapMuseReply(text, queueID))
+        }
+        if (!settled) {
+          const error = new Error(
+            controller.signal.aborted
+              ? "Muse-Antwort abgebrochen"
+              : "Muse-Antwort-Stream beendet, ohne Antwort zu liefern",
+          )
+          // Eine gepufferte Antwort kann noch zur erwarteten Queue-ID passen.
+          if (expectedQueueID === undefined && buffered.size > 0) streamError = error
+          else fail(error)
+        }
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error))
+        if (expectedQueueID === undefined && buffered.size > 0) streamError = failure
+        else fail(failure)
+      }
+    })()
+  }
+
+  return {
+    expect: (queueID: string) => {
+      if (settled || expectedQueueID !== undefined) return
+      if (!queueID) {
+        fail(new Error("Muse-Queue-ID fehlt"))
+        return
+      }
+      expectedQueueID = queueID
+      const candidate = buffered.get(queueID)
+      buffered.clear()
+      if (candidate !== undefined) settle(candidate)
+      else if (streamError) fail(streamError)
+    },
+    wait: () => {
+      if (signal?.aborted && !settled) abort()
+      if (!settled && expectedQueueID === undefined) fail(new Error("Muse-Queue-ID wurde nicht gesetzt"))
+      return reply
+    },
+    // Begrenzter Teardown: Abort ausloesen, dem Stream per
+    // iterator.return() die Chance zum Aufraeumen geben, aber nie
+    // laenger als closeTimeoutMs warten. Ein Stream, der das
+    // Abort-Signal ignoriert oder dessen next()/return() nie
+    // zurueckkehrt, darf close() (und damit den Tool-Call und das
+    // Session-Cleanup in index.ts) nicht blockieren. Der
+    // Hintergrund-Task ist dann abort-signalisiert und seine
+    // Promise mit einem Catch versehen, sodass weder ein
+    // unhandled rejection noch ein unkontrollierter Task bleibt.
+    // Cleanup-Fehler werden bewusst nicht geworfen, damit sie ein
+    // bereits vorliegendes Ergebnis nicht maskieren.
+    close: async () => {
+      controller.abort()
+      signal?.removeEventListener("abort", onAbort)
+      const cleanup = (async () => {
+        try {
+          await iterator?.return?.()
+        } catch {}
+        await done.catch(() => {})
+      })()
+      void cleanup.catch(() => {})
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          cleanup,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, closeTimeoutMs)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    },
+  }
 }
 
 function stringOption(value: unknown): string {
@@ -85,6 +276,14 @@ export function idempotencyKey(sessionID: string, messageID: string, callID: str
   return `muse:${digest}`
 }
 
+export function transportSessionID(sessionID: string, messageID: string, callID: string): string {
+  const digest = createHash("sha256")
+    .update(`orb-muse-transport\n${sessionID}\n${messageID}\n${callID}`)
+    .digest("hex")
+    .slice(0, 32)
+  return `ses_muse_${digest}`
+}
+
 export function signRequest(
   secret: string,
   method: string,
@@ -128,6 +327,7 @@ export async function delegateToMuse(input: DelegateInput): Promise<DelegateResu
     text: task,
     session_id: input.sessionID,
     idempotency_key: idempotencyKey(input.sessionID, input.messageID, input.callID),
+    ...(input.replyResume === undefined ? {} : { reply_resume: input.replyResume }),
   })
   const timeoutMs = input.timeoutMs ?? REQUEST_TIMEOUT_MS
   const fetchImpl = input.fetchImpl ?? fetch

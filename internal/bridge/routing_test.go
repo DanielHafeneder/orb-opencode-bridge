@@ -199,18 +199,31 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	if got := q.List(DirToOpenCode, StatusPending, 10); len(got) != 1 {
 		t.Fatalf("Duplikat bei done eingereiht: %+v", got)
 	}
-	// Worker stellt genau einmal in die Orchestrator-Session zu.
+	// Worker stellt genau einmal als synthetische Muse-Antwort in die
+	// Orchestrator-Session zu, nicht als User-Prompt.
 	srv := NewServer(cfg, q, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	srv.workerTick(ctx)
 	if len(*prompts) != 1 {
-		t.Fatalf("Prompts an OpenCode: %d", len(*prompts))
+		t.Fatalf("Synthetische Antworten an OpenCode: %d", len(*prompts))
 	}
 	var pb map[string]any
-	if json.Unmarshal([]byte((*prompts)[0]), &pb) != nil || pb["text"] != "Ergebnis fuer Orchestrator" {
-		t.Fatalf("Prompt-Body falsch: %s", (*prompts)[0])
+	if json.Unmarshal([]byte((*prompts)[0]), &pb) != nil {
+		t.Fatalf("Synthetic-Body ungueltig: %s", (*prompts)[0])
 	}
-	if _, ok := pb["metadata"]; ok {
-		t.Fatalf("Orchestrator-Rueckantwort darf Session-Konfiguration nicht ueberschreiben: %s", (*prompts)[0])
+	if pb["text"] != museReplyText(claim.Item.ID, "Ergebnis fuer Orchestrator") {
+		t.Fatalf("Synthetic-Text falsch: %s", (*prompts)[0])
+	}
+	if pb["description"] != "Muse-Antwort (Queue-ID "+claim.Item.ID+")" {
+		t.Fatalf("Synthetic-Beschreibung falsch: %s", (*prompts)[0])
+	}
+	meta, ok := pb["metadata"].(map[string]any)
+	if !ok || meta["source"] != "orb-muse" || meta["queueID"] != claim.Item.ID || len(meta) != 2 {
+		t.Fatalf("Synthetic-Metadaten falsch: %s", (*prompts)[0])
+	}
+	for _, key := range []string{"agent", "model"} {
+		if _, exists := pb[key]; exists {
+			t.Fatalf("Synthetic-Rueckantwort darf Session-Konfiguration nicht ueberschreiben (%q): %s", key, (*prompts)[0])
+		}
 	}
 	if len(*sessions) != 0 {
 		t.Fatalf("Orchestrator-Rueckantwort darf keine neue Session erstellen: %v", *sessions)
@@ -218,6 +231,9 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
 	if len(delivered) != 1 || delivered[0].SessionID != "ses-orchestrator" {
 		t.Fatalf("Delivered-Session falsch: %+v", delivered)
+	}
+	if pb["id"] != syntheticMessageID(delivered[0].ID) || pb["resume"] != true {
+		t.Fatalf("Synthetic-ID/Resume falsch: %s", (*prompts)[0])
 	}
 	// Feedback traegt reply_to, ist aber selbst nicht beantwortbar.
 	feedback := q.List(DirToOrb, StatusPending, 10)
@@ -228,6 +244,77 @@ func TestOrchestratorReplyRouting(t *testing.T) {
 		map[string]any{"kind": "prompt", "prompt": "Schleife", "session_id": "ses-orchestrator", "reply_to": feedback[0].ID})
 	if code != http.StatusForbidden {
 		t.Fatalf("reply_to auf Feedback: HTTP %d", code)
+	}
+}
+
+// reply_resume=false wird vom urspruenglichen OpenCode-Auftrag auf die
+// Rueckantwort vererbt: synthetische Zustellung ohne Agent-Turn und ohne
+// opencode_result-Feedback an Orb.
+func TestReplyResumeFalseInheritedAndNoFeedback(t *testing.T) {
+	oc, prompts, sessions := mockOpenCode(t)
+	cfg := testConfig()
+	client := NewOpenCodeClient(oc.URL, "opencode", "test-passwort")
+	client.PollInterval = time.Millisecond
+	ts, q, c := newTestServer(t, cfg, client)
+	ctx := context.Background()
+
+	code, raw, err := ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "result", "text": "Auftrag", "session_id": "ses-transport", "reply_resume": false})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("opencode-webhook: %d %v %s", code, err, raw)
+	}
+	var queued struct {
+		Queued string `json:"queued"`
+	}
+	if json.Unmarshal(raw, &queued) != nil || queued.Queued == "" {
+		t.Fatalf("Queue-ID fehlt: %s", raw)
+	}
+	code, raw, err = c.Do(ctx, http.MethodPost, "/queue/claim", map[string]any{"direction": DirToOrb})
+	if err != nil || code != 200 {
+		t.Fatalf("claim: %d %v", code, err)
+	}
+	var claim struct {
+		Item *Item `json:"item"`
+	}
+	if json.Unmarshal(raw, &claim) != nil || claim.Item == nil || claim.Item.ID != queued.Queued || claim.Item.ReplyResume == nil || *claim.Item.ReplyResume {
+		t.Fatalf("Claim ohne reply_resume=false: %s", raw)
+	}
+	code, raw, err = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "Transport-Antwort", "session_id": "ses-transport", "reply_to": claim.Item.ID})
+	if err != nil || code != http.StatusAccepted {
+		t.Fatalf("reply: %d %v %s", code, err, raw)
+	}
+	// reply_resume darf von Muse nicht gesetzt werden.
+	code, _, _ = c.Do(ctx, http.MethodPost, "/webhook/orb",
+		map[string]any{"kind": "prompt", "prompt": "x", "session_id": "ses-transport", "reply_to": claim.Item.ID, "reply_resume": false})
+	if code != http.StatusBadRequest {
+		t.Fatalf("reply_resume auf /webhook/orb: HTTP %d", code)
+	}
+	// reply_resume nur fuer kind=result.
+	code, _, _ = ocClient(ts).Do(ctx, http.MethodPost, "/webhook/opencode",
+		map[string]any{"kind": "event", "text": "x", "reply_resume": false})
+	if code != http.StatusBadRequest {
+		t.Fatalf("reply_resume auf kind=event: HTTP %d", code)
+	}
+	pending := q.List(DirToOpenCode, StatusPending, 10)
+	if len(pending) != 1 || pending[0].ReplyResume == nil || *pending[0].ReplyResume {
+		t.Fatalf("Rueckantwort ohne vererbtes reply_resume=false: %+v", pending)
+	}
+	srv := NewServer(cfg, q, client, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv.workerTick(ctx)
+	if len(*prompts) != 1 || len(*sessions) != 0 {
+		t.Fatalf("Synthetische Zustellung falsch: prompts=%d sessions=%d", len(*prompts), len(*sessions))
+	}
+	var pb map[string]any
+	if json.Unmarshal([]byte((*prompts)[0]), &pb) != nil || pb["resume"] != false {
+		t.Fatalf("resume=false nicht an OpenCode uebergeben: %s", (*prompts)[0])
+	}
+	if feedback := q.List(DirToOrb, StatusPending, 10); len(feedback) != 0 {
+		t.Fatalf("Transport-Antwort darf kein Feedback erzeugen: %+v", feedback)
+	}
+	delivered := q.List(DirToOpenCode, StatusDelivered, 10)
+	if len(delivered) != 1 || delivered[0].SessionID != "ses-transport" || delivered[0].ReplyTo != claim.Item.ID {
+		t.Fatalf("Delivered-Status falsch: %+v", delivered)
 	}
 }
 
