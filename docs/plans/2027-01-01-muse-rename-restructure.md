@@ -16,7 +16,7 @@
 - Wire break accepted: bridge image and installed plugin are upgraded together (spec §10 host steps).
 - Unchanged invariants (must not change behaviour): signature v2 construction, bearer handling, 401/403 semantics, nonce persistence and fail-closed behaviour, replay window `5 * time.Minute`, role check order, queue JSONL/fsync/statuses (`pending`, `claimed`, `sending`, `done`, `delivered`, `dead`, `unknown`), claim lease, ack/nack, dead-letter after `BRIDGE_MAX_ATTEMPTS`, retention, compaction, resource limits, deterministic IDs, `reply_to`/`reply_resume`, synthetic delivery, `HasKnownSession`, `opencode_result` feedback, loopback only, production port `8787`, integration-test ports `20000–29999`, OpenCode `http://127.0.0.1:4096` only, Tailscale Serve external `443`, no Funnel.
 - Already-Muse names stay: `BRIDGE_MUSE_HMAC_SECRET`, `BRIDGE_MUSE_BEARER_TOKEN`, all other `BRIDGE_*`/`OPENCODE_*`, `muse_delegate`, `muse_run`, `muse-developer`, `ses_muse_` transport prefix, `<background-result kind="muse" ...>` wrapper text, `idempotency_key` format `muse:<hex>`, Docker volume `bridge-data`.
-- English everywhere in code, comments, logs, errors, tests, scripts, Docker files, `.env.example`, Makefile, README, `docs/*.md` (except `docs/specs/` and `docs/plans/`, which quote the pre-rename strings).
+- English everywhere in code, comments, logs, errors, tests, scripts, Docker files, `.env.example`, Makefile, README, `docs/*.md` (except `docs/specs/`, which quote the pre-rename strings, and this exact historical plan file, which is preserved as project history).
 - No security-coverage test removed. Deletions limited to `Queue.Counts`, `Queue.HasDeliveredSession`, `Verifier.NonceCount`, `Sign`. Kept test seams: `NewQueue`, `Queue.List`, `Queue.LogBytes`, `Queue.StoredCount`, `OpenCodeClient.Health`, `NonceStore.Count`.
 - Test edits limited to: renamed identifiers/paths/env names, translated German strings, the inline legacy-signature fixture (Task 1), the four `Config` literal consolidations (Task 1), the shared plugin fixture (Task 2).
 - Toolchain (no Go, Node or Docker on PATH by default). Prepend to every shell step:
@@ -852,7 +852,15 @@ Verification result: `go vet ./...`, `go test ./... -count=1`, the direct Node p
 
 - [x] **Step 2: Run repository rename, docs, and history checks**
 
-Run the spec §8 checks: no non-`forbidden` `orb` matches outside `docs/specs` and `docs/plans`; no `claude`/`Claude`/`ClaudeSecret` outside the allowed model ID; no German text in code, script, Docker/config, README, or docs; README has the required four sections and links; `.env.example` is canonical; orphan root markdown files are absent; module path and import are correct; renamed file history follows; dead symbols are absent and retained seams remain; legacy signature test still asserts 401; baseline test coverage remains.
+Canonical rename gate (run from the repository root): scan tracked repository content, excluding `docs/specs/` and only this exact historical plan path. The historical plan is preserved project history; all other tracked plan files, including future plans, remain in scope. `docs/specs/` remains excluded because it quotes pre-rename strings.
+
+```sh
+git grep -n -i -E '[o]rb' -- . ':(exclude)docs/specs/**' ':(exclude)docs/plans/2027-01-01-muse-rename-restructure.md' | grep -vi forbidden
+```
+
+Expected: no non-`forbidden` matches. The exact plan exception does not exclude the plans directory or the new implementation plan.
+
+Also run the spec §8 checks: no `claude`/`Claude`/`ClaudeSecret` outside the allowed model ID; no German text in code, script, Docker/config, README, or docs; README has the required four sections and links; `.env.example` is canonical; orphan root markdown files are absent; module path and import are correct; renamed file history follows; dead symbols are absent and retained seams remain; legacy signature test still asserts 401; baseline test coverage remains.
 
 For safe public documentation, repeat the absolute-local-path and concrete-loopback-IP scan against `README.md` and `docs/{architecture,configuration,development}.md`.
 

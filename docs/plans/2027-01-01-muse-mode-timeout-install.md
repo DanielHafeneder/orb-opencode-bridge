@@ -39,7 +39,7 @@
 | `docs/configuration.md` | `museRunTimeoutMs` default, units, and validation rules. |
 | `docs/development.md` | Updated plugin test and timeout behavior documentation. |
 | `opencode/AGENTS.md.example` | Explicit repo/branch authorization wording; mode is a selector, not authorization. |
-| `docs/plans/2027-01-01-muse-rename-restructure.md` | Correct the canonical `orb` rename scan’s historical-plan exclusion only. |
+| `docs/plans/2027-01-01-muse-rename-restructure.md` | Correct the canonical legacy project identifier scan’s historical-plan exclusion only. |
 
 ### Task 1: Task envelopes, authorization wording, and rejection
 
@@ -141,22 +141,31 @@
 
 **Files:**
 - Modify: `docs/plans/2027-01-01-muse-rename-restructure.md`
+- Modify: `docs/plans/2027-01-01-muse-mode-timeout-install.md`
 - Review for consistency: `README.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/development.md`, `opencode/AGENTS.md.example`
 
 **Interfaces:**
-- Consumes: exact rename scan command and directory exclusions in the historical plan; current behavior from Tasks 1–3.
+- Consumes: the historical plan's tracked-content rename scan; current behavior from Tasks 1–3.
 - Produces: a canonical scan excluding the historical plan by exact path only, with existing `docs/specs/` treatment unchanged.
 
-- [ ] **Step 1: Inspect the canonical scan command in the historical plan.** Confirm current broad `docs/plans/**` exclusion and preserve its surrounding scan scope and existing `docs/specs/` exclusion.
-- [ ] **Step 2: Update only the scan path exclusion.** Remove broad `docs/plans/**`; add `docs/plans/2027-01-01-muse-rename-restructure.md` as the sole exact plan-path exclusion. Do not exclude the plans directory. Keep the existing `docs/specs/` directory exclusion unchanged because those specs quote pre-rename strings. State that the historical plan is preserved history and otherwise in scan scope, and do not claim it is the only historical document outside every rename scan.
+- [x] **Step 1: Inspect the canonical scan command in the historical plan.** Confirm the scan is `git grep` over tracked repository content and preserve its surrounding scan scope and existing `docs/specs/` exclusion.
+- [x] **Step 2: Update only the scan path exclusion.** Remove the broad plans-directory exclusion; add `docs/plans/2027-01-01-muse-rename-restructure.md` as the sole exact plan-path exclusion. Do not exclude the plans directory. Keep the `docs/specs/` directory exclusion unchanged because those specs quote pre-rename strings. State that the historical plan is preserved history and otherwise in scan scope; the new implementation plan is not excluded.
 - [ ] **Step 3: Cross-check docs and commit.** Confirm all documentation agrees on task shape, explicit named repo/branch authorization, timeout semantics, install/update safety, and Compose volume namespacing. Confirm approved public-reuse wording is unchanged.
 
+  Canonical rename gate (run from the repository root):
+
   ```sh
-  git add docs/plans/2027-01-01-muse-rename-restructure.md
-  git commit -m "docs: scope historical Muse rename scan exception"
+  git grep -n -i -E '[o]rb' -- . ':(exclude)docs/specs/**' ':(exclude)docs/plans/2027-01-01-muse-rename-restructure.md' | grep -vi forbidden
   ```
 
-  Expected: only the historical plan is committed in this logical part.
+  Expected: no non-`forbidden` matches, including in this implementation plan.
+
+```sh
+git add docs/plans/2027-01-01-muse-rename-restructure.md docs/plans/2027-01-01-muse-mode-timeout-install.md
+git commit -m "docs: scope historical Muse rename scan exception"
+```
+
+Expected: both plan files are in this logical commit.
 
 ### Task 5: Full gates, reviews, and final handoff
 
